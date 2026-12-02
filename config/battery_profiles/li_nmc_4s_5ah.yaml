@@ -1,0 +1,19 @@
+name: li_nmc_4s_5ah
+display_name: 4S Li-ion NMC (5.0 Ah)
+chemistry: NMC
+series_cells: 4
+nominal_cell_voltage_v: 3.70
+max_cell_voltage_v: 4.20
+min_cell_voltage_v: 2.80
+nominal_pack_voltage_v: 14.80
+max_pack_voltage_v: 16.80
+min_pack_voltage_v: 11.20
+nominal_capacity_ah: 5.0
+max_charge_current_a: 5.0
+max_discharge_current_a: 10.0
+min_charge_temp_c: 0.0
+max_charge_temp_c: 45.0
+min_discharge_temp_c: -10.0
+max_discharge_temp_c: 60.0
+sense_resistor_mohm: 1.0
+cell_internal_resistance_ohm: 0.025

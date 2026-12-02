@@ -1,0 +1,17 @@
+# BMS Studio runtime and Raspberry Pi 5 ARM64 dependencies
+PySide6>=6.6.0
+pyqtgraph>=0.13.3
+numpy>=1.26.0
+pyyaml>=6.0.1
+pydantic>=2.5.0
+pyserial>=3.5
+smbus2>=0.4.3
+
+# Optional USB HID fallbacks (Linux uses native /dev/hidraw* primarily)
+# hidapi>=0.14.0
+# pyusb>=1.2.1
+
+# Development, testing & packaging
+pytest>=8.0.0
+pytest-qt>=4.4.0
+pyinstaller>=6.6.0

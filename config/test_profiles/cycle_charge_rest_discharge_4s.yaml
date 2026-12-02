@@ -1,0 +1,22 @@
+name: cycle_charge_rest_discharge_4s
+display_name: 4S NMC Charge -> Rest -> Discharge Cycle
+battery_profile: li_nmc_4s_5ah
+operation_mode: CHARGE_REST_DISCHARGE
+target_voltage_v: 16.80
+target_current_a: 2.50
+target_power_w: 0.0
+termination_current_a: 0.25
+cutoff_voltage_v: 11.40
+min_cell_cutoff_v: 2.80
+max_cell_cutoff_v: 4.20
+max_duration_s: 28800.0
+rest_duration_s: 10.0
+cycle_count: 1
+sampling_interval_s: 0.5
+controller_name: cccv_charger
+enabled_estimators:
+  - coulomb_counting
+  - ocv_lookup
+  - ekf
+  - ukf
+shadow_mode: false

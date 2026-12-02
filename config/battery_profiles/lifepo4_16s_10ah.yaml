@@ -1,0 +1,19 @@
+name: lifepo4_16s_10ah
+display_name: 16S LiFePO4 (10.0 Ah)
+chemistry: LFP
+series_cells: 16
+nominal_cell_voltage_v: 3.20
+max_cell_voltage_v: 3.65
+min_cell_voltage_v: 2.50
+nominal_pack_voltage_v: 51.20
+max_pack_voltage_v: 58.40
+min_pack_voltage_v: 40.00
+nominal_capacity_ah: 10.0
+max_charge_current_a: 5.0
+max_discharge_current_a: 1.0
+min_charge_temp_c: 0.0
+max_charge_temp_c: 45.0
+min_discharge_temp_c: -10.0
+max_discharge_temp_c: 60.0
+sense_resistor_mohm: 1.0
+cell_internal_resistance_ohm: 0.015

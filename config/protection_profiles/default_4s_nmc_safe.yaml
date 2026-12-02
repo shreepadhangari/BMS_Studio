@@ -1,0 +1,38 @@
+name: default_4s_nmc_safe
+display_name: Default 4S NMC Safe Protection Profile
+bms:
+  cuv_threshold_v: 2.75
+  cuv_delay_ms: 1000.0
+  cov_threshold_v: 4.25
+  cov_delay_ms: 500.0
+  occ_threshold_a: 6.0
+  ocd1_threshold_a: 12.0
+  ocd2_threshold_a: 16.0
+  scd_threshold_a: 40.0
+  otc_threshold_c: 50.0
+  otd_threshold_c: 60.0
+  utc_threshold_c: 0.0
+  utd_threshold_c: -10.0
+charger:
+  voltage_limit_v: 16.80
+  current_limit_a: 2.50
+  ovp_limit_v: 17.50
+  ocp_limit_a: 3.00
+load:
+  uvp_cutoff_v: 11.40
+  ovp_limit_v: 18.00
+  ocp_limit_a: 10.50
+  opp_limit_w: 160.0
+  mos_otp_c: 90.0
+  ext_otp_c: 65.0
+software:
+  max_pack_voltage_v: 17.0
+  min_pack_voltage_v: 11.2
+  max_cell_voltage_v: 4.22
+  min_cell_voltage_v: 2.78
+  max_charge_current_a: 5.0
+  max_discharge_current_a: 10.0
+  max_temp_c: 55.0
+  min_temp_c: -10.0
+  max_voltage_ramp_v_per_s: 5.0
+  max_current_ramp_a_per_s: 5.0

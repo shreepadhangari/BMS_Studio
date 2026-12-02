@@ -1,0 +1,22 @@
+charger:
+  model: OWON SPE6103
+  port: null  # null = auto-detect CH34x USB serial (/dev/ttyUSB*, /dev/ttyACM*)
+  baudrate: 115200
+  timeout_s: 2.0
+  inter_command_delay_s: 0.100
+
+electronic_load:
+  model: Atorch DL24P
+  backend: auto  # auto | linux_hidraw | windows_hid | hidapi | libusb
+  vid: 0x0483
+  pid: 0x5750
+  device_address: 1
+  enforce_derating: true
+
+bms:
+  model: TI BQ76952
+  i2c_bus: 1
+  i2c_address: 0x08
+  crc_enabled: false
+  sense_resistor_mohm: 1.0
+  default_cell_count: 4

@@ -1,0 +1,16 @@
+application:
+  name: BMS Studio
+  version: 1.0.0
+  default_sampling_interval_s: 0.5
+  ui_refresh_hz: 10
+  stale_telemetry_timeout_s: 3.0
+  min_free_disk_mb: 50.0
+  csv_flush_interval_rows: 5
+  csv_fsync_every_n_flushes: 4
+  simulation_mode_default: false
+  theme: industrial_dark
+
+defaults:
+  battery_profile: li_nmc_4s_5ah
+  protection_profile: default_4s_nmc_safe
+  test_profile: cccv_charge_4s

@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bms-studio"
+version = "1.0.0"
+description = "Native Linux Desktop Battery Management & Testing Platform integrating OWON SPE6103 Charger, Atorch DL24P Load, and TI BQ76952 EVM"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.6.0",
+    "pyqtgraph>=0.13.3",
+    "numpy>=1.26.0",
+    "pyyaml>=6.0.1",
+    "pydantic>=2.5.0",
+    "pyserial>=3.5",
+    "smbus2>=0.4.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-qt>=4.4.0",
+    "pyinstaller>=6.6.0",
+]
+
+[project.scripts]
+bms-studio = "main:main"
+bms-studio-cli = "cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

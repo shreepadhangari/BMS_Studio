@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="22" fill="#0f151e"/>
+  <rect x="6" y="6" width="116" height="116" rx="18" fill="none" stroke="#38bdf8" stroke-width="4"/>
+  <rect x="30" y="34" width="68" height="70" rx="8" fill="#162130" stroke="#e2e8f0" stroke-width="4"/>
+  <rect x="48" y="22" width="32" height="12" rx="3" fill="#38bdf8"/>
+  <path d="M68 46 L48 72 L62 72 L58 94 L80 66 L66 66 Z" fill="#22c55e"/>
+  <text x="64" y="118" font-family="sans-serif" font-size="13" font-weight="bold" fill="#7dd3fc" text-anchor="middle">BMS STUDIO</text>
+</svg>
