@@ -1,4 +1,4 @@
-"""Step 4 — Real-Time Visualization & Historical CSV Test Replay Page."""
+"""Step 4 — Real-Time Visualization Dashboard, Plot Toolbar, and Historical Replay."""
 
 from __future__ import annotations
 
@@ -10,17 +10,14 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QMessageBox,
     QPlainTextEdit,
-    QPushButton,
     QSlider,
     QSplitter,
     QTableWidget,
-    QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -29,18 +26,22 @@ from PySide6.QtWidgets import (
 from bms_studio.core.application_manager import ApplicationManager
 from bms_studio.core.system_snapshot import SystemSnapshot
 from bms_studio.storage.replay_manager import ReplayDataset, ReplayManager
+from bms_studio.ui.components import (
+    PageHeader,
+    StatusBadge,
+    configure_table,
+    format_engineering,
+    make_button,
+    make_text_item,
+)
 from bms_studio.ui.plots.telemetry_plots import TelemetryPlotSuite
-from bms_studio.ui.theme import status_pill_style
-
-
-def _fmt(val: Optional[float], dec: int = 3, unit: str = "") -> str:
-    return "---" if val is None else f"{val:.{dec}f}{unit}"
+from bms_studio.ui.themes import apply_table_item_tone
 
 
 class VisualizationPage(QWidget):
     """Dual-mode plotting and replay page sharing TelemetryPlotSuite."""
 
-    def __init__(self, app_mgr: ApplicationManager, parent: QWidget | None = None) -> None:
+    def __init__(self, app_mgr: ApplicationManager, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.app_mgr = app_mgr
         self._is_replay = False
@@ -49,28 +50,36 @@ class VisualizationPage(QWidget):
         self._play_timer.timeout.connect(self._advance_replay)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
+        root.setContentsMargins(16, 12, 16, 12)
         root.setSpacing(8)
 
-        # Header & Mode Switcher
-        hdr = QHBoxLayout()
-        title = QLabel("STEP 4 — Real-Time Visualization & Historical Test Replay")
-        title.setObjectName("PageTitle")
-        hdr.addWidget(title)
-        hdr.addStretch(1)
+        # Header + Dedicated Plot Control Toolbar
+        header = PageHeader(
+            "Visualization and Replay",
+            "Live multi-channel telemetry charts and recorded CSV analysis.",
+        )
+        self.source_badge = StatusBadge("Live Stream", "ok")
+        header.add_action(self.source_badge)
+        root.addWidget(header)
 
-        self.btn_mode_live = QPushButton("Live Stream")
+        tool_bar = QFrame()
+        tool_bar.setObjectName("Panel")
+        tb_row = QHBoxLayout(tool_bar)
+        tb_row.setContentsMargins(10, 6, 10, 6)
+        tb_row.setSpacing(8)
+
+        self.btn_mode_live = make_button("Live Stream")
         self.btn_mode_live.setCheckable(True)
         self.btn_mode_live.setChecked(True)
         self.btn_mode_live.clicked.connect(lambda: self.set_replay_mode(False))
-        hdr.addWidget(self.btn_mode_live)
+        tb_row.addWidget(self.btn_mode_live)
 
-        self.btn_mode_replay = QPushButton("Historical Replay")
+        self.btn_mode_replay = make_button("Historical Replay", icon_name="history")
         self.btn_mode_replay.setCheckable(True)
         self.btn_mode_replay.clicked.connect(lambda: self.set_replay_mode(True))
-        hdr.addWidget(self.btn_mode_replay)
+        tb_row.addWidget(self.btn_mode_replay)
 
-        hdr.addWidget(QLabel("Live Window:"))
+        tb_row.addWidget(QLabel("Window:"))
         self.cmb_window = QComboBox()
         self.cmb_window.addItem("1 min", 60.0)
         self.cmb_window.addItem("5 min", 300.0)
@@ -78,49 +87,64 @@ class VisualizationPage(QWidget):
         self.cmb_window.addItem("All", None)
         self.cmb_window.setCurrentIndex(1)
         self.cmb_window.currentIndexChanged.connect(self._on_window_changed)
-        hdr.addWidget(self.cmb_window)
+        tb_row.addWidget(self.cmb_window)
 
-        self.btn_reset_zoom = QPushButton("Reset Zoom")
+        tb_row.addStretch(1)
+
+        self.btn_pause_plots = make_button("Pause Plots", icon_name="pause")
+        self.btn_pause_plots.setCheckable(True)
+        self.btn_pause_plots.setToolTip(
+            "Pause GUI trace redraw without interrupting hardware polling or CSV recording"
+        )
+        self.btn_pause_plots.toggled.connect(self._on_pause_plots_toggled)
+        tb_row.addWidget(self.btn_pause_plots)
+
+        self.btn_reset_zoom = make_button("Auto-Range", icon_name="refresh")
         self.btn_reset_zoom.clicked.connect(lambda: self.plots.reset_zoom())
-        hdr.addWidget(self.btn_reset_zoom)
+        tb_row.addWidget(self.btn_reset_zoom)
 
-        self.btn_clear_live = QPushButton("Clear Live Trace")
+        self.btn_clear_live = make_button("Clear Trace")
         self.btn_clear_live.clicked.connect(self.reset_live_traces)
-        hdr.addWidget(self.btn_clear_live)
-        root.addLayout(hdr)
+        tb_row.addWidget(self.btn_clear_live)
 
-        # Replay Toolbar (visible only in Replay mode)
-        self.replay_bar = QGroupBox("Historical CSV Replay Controls")
+        self.btn_export_png = make_button("Export PNG", icon_name="camera")
+        self.btn_export_png.clicked.connect(self._export_plot_image)
+        tb_row.addWidget(self.btn_export_png)
+        root.addWidget(tool_bar)
+
+        # Historical Replay Bar (visible only in Replay mode)
+        self.replay_bar = QFrame()
+        self.replay_bar.setObjectName("Panel")
         rb_lay = QVBoxLayout(self.replay_bar)
-        rb_top = QHBoxLayout()
+        rb_lay.setContentsMargins(10, 8, 10, 8)
+        rb_lay.setSpacing(6)
 
-        rb_top.addWidget(QLabel("Recorded Test:"))
+        rb_top = QHBoxLayout()
+        rb_top.addWidget(QLabel("Recorded CSV:"))
         self.cmb_recent_tests = QComboBox()
         self.cmb_recent_tests.setMinimumWidth(260)
-        rb_top.addWidget(self.cmb_recent_tests)
+        rb_top.addWidget(self.cmb_recent_tests, 1)
 
-        self.btn_refresh_tests = QPushButton("Refresh List")
+        self.btn_refresh_tests = make_button("Refresh", icon_name="refresh")
         self.btn_refresh_tests.clicked.connect(self.refresh_saved_tests)
         rb_top.addWidget(self.btn_refresh_tests)
 
-        self.btn_load_selected = QPushButton("Load Selected")
-        self.btn_load_selected.setObjectName("PrimaryButton")
+        self.btn_load_selected = make_button("Load Selected", variant="primary")
         self.btn_load_selected.clicked.connect(self._load_selected_recent)
         rb_top.addWidget(self.btn_load_selected)
 
-        self.btn_browse_csv = QPushButton("Open CSV...")
+        self.btn_browse_csv = make_button("Open CSV...")
         self.btn_browse_csv.clicked.connect(self._browse_and_load_csv)
         rb_top.addWidget(self.btn_browse_csv)
 
-        self.btn_export_summary = QPushButton("Export JSON Summary")
+        self.btn_export_summary = make_button("Export JSON Summary", icon_name="export")
         self.btn_export_summary.clicked.connect(self._export_summary_json)
         self.btn_export_summary.setEnabled(False)
         rb_top.addWidget(self.btn_export_summary)
-        rb_top.addStretch(1)
         rb_lay.addLayout(rb_top)
 
         rb_scrub = QHBoxLayout()
-        self.btn_play = QPushButton("Play")
+        self.btn_play = make_button("Play", icon_name="run")
         self.btn_play.clicked.connect(self._toggle_play)
         self.btn_play.setEnabled(False)
         rb_scrub.addWidget(self.btn_play)
@@ -139,6 +163,7 @@ class VisualizationPage(QWidget):
         rb_scrub.addWidget(self.slider_scrub, 1)
 
         self.lbl_scrub_pos = QLabel("0 / 0 (0.0 s)")
+        self.lbl_scrub_pos.setObjectName("Readout")
         rb_scrub.addWidget(self.lbl_scrub_pos)
         rb_lay.addLayout(rb_scrub)
 
@@ -146,13 +171,16 @@ class VisualizationPage(QWidget):
         root.addWidget(self.replay_bar)
 
         # Synchronized Readout Strip
-        self.lbl_cursor_readout = QLabel("Pack: --- V | --- A | --- W | Min/Max Cell: --- | Temp: --- | SOC: ---")
-        self.lbl_cursor_readout.setStyleSheet(
-            "background-color: #161e29; border: 1px solid #263244; border-radius: 5px; padding: 6px 10px; font-weight: 600;"
-        )
-        root.addWidget(self.lbl_cursor_readout)
+        readout_bar = QFrame()
+        readout_bar.setObjectName("PanelSubtle")
+        ro_lay = QHBoxLayout(readout_bar)
+        ro_lay.setContentsMargins(10, 5, 10, 5)
+        self.lbl_cursor_readout = QLabel("Awaiting telemetry...")
+        self.lbl_cursor_readout.setObjectName("Readout")
+        ro_lay.addWidget(self.lbl_cursor_readout, 1)
+        root.addWidget(readout_bar)
 
-        # Main Splitter: 5-Plot PyQtGraph Canvas + Inspector Drawer (Metadata / Events)
+        # Main Splitter: Scientific Plot Suite + Replay Inspector Drawer
         splitter = QSplitter(Qt.Orientation.Vertical)
         root.addWidget(splitter, 1)
 
@@ -161,16 +189,14 @@ class VisualizationPage(QWidget):
         splitter.addWidget(self.plots)
 
         self.inspector_tabs = QTabWidget()
-        self.inspector_tabs.setMaximumHeight(210)
+        self.inspector_tabs.setMaximumHeight(200)
         self.txt_meta = QPlainTextEdit()
         self.txt_meta.setReadOnly(True)
-        self.inspector_tabs.addTab(self.txt_meta, "Metadata & Profile Summary")
+        self.inspector_tabs.addTab(self.txt_meta, "Metadata and Profile Summary")
 
         self.tbl_replay_events = QTableWidget(0, 4)
         self.tbl_replay_events.setHorizontalHeaderLabels(["UTC Time", "Severity", "Category", "Message"])
-        self.tbl_replay_events.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.tbl_replay_events.verticalHeader().setVisible(False)
-        self.tbl_replay_events.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        configure_table(self.tbl_replay_events, sortable=True, row_height=24)
         self.inspector_tabs.addTab(self.tbl_replay_events, "Recorded Events")
         self.inspector_tabs.setVisible(False)
         splitter.addWidget(self.inspector_tabs)
@@ -185,19 +211,37 @@ class VisualizationPage(QWidget):
         self.inspector_tabs.setVisible(self._is_replay)
         self.cmb_window.setEnabled(not self._is_replay)
         self.btn_clear_live.setEnabled(not self._is_replay)
-        if not self._is_replay:
+        self.btn_pause_plots.setEnabled(not self._is_replay)
+
+        if self._is_replay:
+            self.source_badge.set_status("Historical Replay", "info", icon_name="history")
+            self.refresh_saved_tests()
+        else:
+            self.source_badge.set_status(
+                "Simulation Stream" if self.app_mgr.devices.simulation_mode else "Live Hardware Stream",
+                "warn" if self.app_mgr.devices.simulation_mode else "ok",
+            )
             self._play_timer.stop()
             self.btn_play.setText("Play")
             self.plots.reset_live(self.app_mgr.active_battery, self.app_mgr.active_protection)
-        else:
-            self.refresh_saved_tests()
+
+    def _on_pause_plots_toggled(self, paused: bool) -> None:
+        self.plots.set_plot_paused(paused)
+        self.btn_pause_plots.setText("Resume Plots" if paused else "Pause Plots")
+        self.btn_pause_plots.set_icon_name("run" if paused else "pause")
+        if paused and not self._is_replay:
+            self.source_badge.set_status("Plot Paused (Acq Live)", "warn")
+        elif not self._is_replay:
+            self.source_badge.set_status(
+                "Simulation Stream" if self.app_mgr.devices.simulation_mode else "Live Hardware Stream",
+                "warn" if self.app_mgr.devices.simulation_mode else "ok",
+            )
 
     def reset_live_traces(self) -> None:
         self.plots.reset_live(self.app_mgr.active_battery, self.app_mgr.active_protection)
 
     def _on_window_changed(self) -> None:
-        val = self.cmb_window.currentData()
-        self.plots.set_time_window_s(val)
+        self.plots.set_time_window_s(self.cmb_window.currentData())
 
     def refresh_saved_tests(self) -> None:
         self.cmb_recent_tests.clear()
@@ -246,28 +290,35 @@ class VisualizationPage(QWidget):
         self.txt_meta.setPlainText(json.dumps(meta_display, indent=2))
 
         events = dataset.metadata.get("event_summary") or dataset.metadata.get("events") or []
+        self.tbl_replay_events.setSortingEnabled(False)
         self.tbl_replay_events.setRowCount(len(events))
         for row, ev in enumerate(events):
-            self.tbl_replay_events.setItem(row, 0, QTableWidgetItem(str(ev.get("timestamp_utc", ""))))
-            self.tbl_replay_events.setItem(row, 1, QTableWidgetItem(str(ev.get("severity", ""))))
-            self.tbl_replay_events.setItem(row, 2, QTableWidgetItem(str(ev.get("category", ""))))
-            self.tbl_replay_events.setItem(row, 3, QTableWidgetItem(str(ev.get("message", ""))))
+            sev = str(ev.get("severity", ""))
+            tone_kind = {"INFO": "idle", "WARNING": "warn", "SAFETY": "info", "FAULT": "err", "CRITICAL": "err"}.get(sev, "idle")
+            self.tbl_replay_events.setItem(row, 0, make_text_item(str(ev.get("timestamp_utc", ""))))
+            it_s = make_text_item(sev)
+            apply_table_item_tone(it_s, tone_kind)
+            self.tbl_replay_events.setItem(row, 1, it_s)
+            self.tbl_replay_events.setItem(row, 2, make_text_item(str(ev.get("category", ""))))
+            self.tbl_replay_events.setItem(row, 3, make_text_item(str(ev.get("message", ""))))
+        self.tbl_replay_events.setSortingEnabled(True)
 
     def _toggle_play(self) -> None:
         if self._play_timer.isActive():
             self._play_timer.stop()
             self.btn_play.setText("Play")
+            self.btn_play.set_icon_name("run")
         else:
             if self._dataset and self.slider_scrub.value() >= len(self._dataset.snapshots) - 1:
                 self.slider_scrub.setValue(0)
             ms = int(self.cmb_speed.currentData() or 250)
             self._play_timer.start(ms)
             self.btn_play.setText("Pause")
+            self.btn_play.set_icon_name("pause")
 
     def _update_timer_speed(self) -> None:
         if self._play_timer.isActive():
-            ms = int(self.cmb_speed.currentData() or 250)
-            self._play_timer.setInterval(ms)
+            self._play_timer.setInterval(int(self.cmb_speed.currentData() or 250))
 
     def _advance_replay(self) -> None:
         if self._dataset is None or not self._dataset.snapshots:
@@ -278,6 +329,7 @@ class VisualizationPage(QWidget):
         if cur + 1 >= len(self._dataset.snapshots):
             self._play_timer.stop()
             self.btn_play.setText("Play")
+            self.btn_play.set_icon_name("run")
             return
         self.slider_scrub.setValue(cur + 1)
 
@@ -287,17 +339,35 @@ class VisualizationPage(QWidget):
         self.plots.set_cursor_index(idx)
         self._update_cursor_readout(self._dataset.snapshots[idx], idx, len(self._dataset.snapshots))
 
-    def _update_cursor_readout(self, snap: SystemSnapshot, idx: int | None = None, total: int | None = None) -> None:
-        prefix = f"Sample {idx + 1}/{total} | " if idx is not None and total is not None else f"Seq {snap.sequence} | "
+    def _update_cursor_readout(
+        self,
+        snap: SystemSnapshot,
+        idx: Optional[int] = None,
+        total: Optional[int] = None,
+    ) -> None:
+        prefix = f"Historical {idx + 1}/{total} | " if idx is not None and total is not None else f"Seq {snap.sequence} | "
         if idx is not None and total is not None:
             self.lbl_scrub_pos.setText(f"{idx + 1} / {total} ({snap.elapsed_test_s:.1f} s)")
         self.lbl_cursor_readout.setText(
-            f"{prefix}Phase={snap.active_phase} | Pack={_fmt(snap.pack_voltage_v, 3, 'V')} "
-            f"I={_fmt(snap.pack_current_a, 3, 'A')} P={_fmt(snap.pack_power_w, 2, 'W')} | "
-            f"Cells=[{_fmt(snap.min_cell_voltage_v, 3)}..{_fmt(snap.max_cell_voltage_v, 3)}]V | "
-            f"MaxT={_fmt(snap.max_temp_c, 1, '°C')} | "
-            f"SOC(EKF/CC)={_fmt(snap.soc_ekf_pct, 1, '%')}/{_fmt(snap.soc_coulomb_pct, 1, '%')}"
+            f"{prefix}Phase={snap.active_phase}  |  "
+            f"Stack {format_engineering(snap.stack_voltage_v, 3, ' V')}  |  "
+            f"I {format_engineering(snap.pack_current_a, 3, ' A', signed=True)}  |  "
+            f"P {format_engineering(snap.pack_power_w, 2, ' W')}  |  "
+            f"Cells [{format_engineering(snap.min_cell_voltage_v, 3)}..{format_engineering(snap.max_cell_voltage_v, 3)}] V  |  "
+            f"MaxT {format_engineering(snap.max_temp_c, 1, ' °C')}  |  "
+            f"EKF {format_engineering(snap.soc_ekf_pct, 1, '%')} / CC {format_engineering(snap.soc_coulomb_pct, 1, '%')}"
         )
+
+    def _export_plot_image(self) -> None:
+        default_path = str(self.app_mgr.user_dirs["tests_dir"] / "bms_studio_plot.png")
+        out_path, _ = QFileDialog.getSaveFileName(self, "Export Plot PNG", default_path, "PNG Image (*.png)")
+        if not out_path:
+            return
+        ok = self.plots.export_current_image(Path(out_path))
+        if ok:
+            QMessageBox.information(self, "Plot Exported", f"Saved plot snapshot to:\n{out_path}")
+        else:
+            QMessageBox.warning(self, "Export Failed", "Unable to write PNG image.")
 
     def _export_summary_json(self) -> None:
         if self._dataset is None:
@@ -314,5 +384,10 @@ class VisualizationPage(QWidget):
     def update_snapshot(self, snap: SystemSnapshot) -> None:
         if self._is_replay:
             return
+        if not self.btn_pause_plots.isChecked():
+            self.source_badge.set_status(
+                "Simulation Stream" if snap.simulation_mode else "Live Hardware Stream",
+                "warn" if snap.simulation_mode else "ok",
+            )
         self.plots.append_snapshot(snap)
         self._update_cursor_readout(snap)

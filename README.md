@@ -39,6 +39,8 @@ QT_QPA_PLATFORM=offscreen pytest tests -v
 ## Documentation
 
 - [Backend Integration Audit](docs/backend_integration_audit.md)
+- [UI/UX Audit](docs/ui_ux_audit.md)
+- [Design System & Themes](docs/design_system.md)
 - [Device Capability Matrix](docs/device_capability_matrix.md)
 - [Software Architecture](docs/software_architecture.md)
 - [Hardware Integration](docs/hardware_integration.md)

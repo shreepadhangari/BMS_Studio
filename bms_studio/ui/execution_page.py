@@ -1,25 +1,25 @@
-"""Step 3 — Live Test Execution Control, Multi-Instrument Matrix, Fault Injection & Event Log."""
+"""Step 3 — Live Experiment Control, Telemetry KPI Strip, Setpoint Monitor, and Event Log."""
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import List, Optional
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMessageBox,
-    QPushButton,
-    QSplitter,
+    QScrollArea,
     QTableWidget,
-    QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -28,197 +28,240 @@ from PySide6.QtWidgets import (
 from bms_studio.core.application_manager import ApplicationManager
 from bms_studio.core.event_manager import EventSeverity, SystemEvent
 from bms_studio.core.system_snapshot import SystemSnapshot
-from bms_studio.core.test_engine import TestState
+from bms_studio.core.test_engine import PreTestChecklistResult, TestState
+from bms_studio.ui.components import (
+    MeasurementStrip,
+    PageHeader,
+    StatusBadge,
+    configure_table,
+    confirm_hazardous_action,
+    format_engineering,
+    make_button,
+    make_text_item,
+)
 from bms_studio.ui.qt_bridge import AsyncTaskDispatcher
-from bms_studio.ui.theme import status_pill_style
-
-
-def _fmt(val: Optional[float], decimals: int = 3, unit: str = "") -> str:
-    if val is None:
-        return "---"
-    return f"{val:.{decimals}f}{unit}"
+from bms_studio.ui.themes import apply_table_item_tone, apply_tone
 
 
 class ExecutionPage(QWidget):
-    """Step 3 HMI page for orchestrating tests, monitoring live status, and injecting sim faults."""
+    """Step 3 workstation interface for test lifecycle, setpoint verification, and logging status."""
 
     open_visualization_requested = Signal(str)
 
-    def __init__(self, app_mgr: ApplicationManager, parent: QWidget | None = None) -> None:
+    def __init__(self, app_mgr: ApplicationManager, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.app_mgr = app_mgr
         self._dispatcher = AsyncTaskDispatcher(self)
         self._dispatcher.completed.connect(self._on_task_completed)
         self._dispatcher.failed.connect(self._on_task_failed)
+
         self._last_csv_path: str = ""
+        self._last_readiness: Optional[PreTestChecklistResult] = None
+        self._event_cache: List[SystemEvent] = []
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
+        root.setContentsMargins(16, 12, 16, 12)
         root.setSpacing(10)
 
-        # Header & Control Bar
-        hdr = QHBoxLayout()
-        title = QLabel("STEP 3 — Live Test Execution & Safety Shield Supervision")
-        title.setObjectName("PageTitle")
-        hdr.addWidget(title)
-        hdr.addStretch(1)
+        # Header + Dedicated Execution Action Toolbar
+        header = PageHeader(
+            "Test Execution",
+            "Monitor live measurements, controller vs SafetyShield commands, and data logging.",
+        )
+        self.state_badge = StatusBadge("Disconnected", "idle")
+        header.add_action(self.state_badge)
+        root.addWidget(header)
 
-        self.btn_start = QPushButton("Start Test")
-        self.btn_start.setObjectName("SuccessButton")
+        cmd_bar = QFrame()
+        cmd_bar.setObjectName("Panel")
+        cmd_row = QHBoxLayout(cmd_bar)
+        cmd_row.setContentsMargins(10, 6, 10, 6)
+        cmd_row.setSpacing(8)
+
+        self.btn_start = make_button("Start Test", variant="primary", icon_name="run")
         self.btn_start.clicked.connect(self._on_start_clicked)
-        hdr.addWidget(self.btn_start)
+        cmd_row.addWidget(self.btn_start)
 
-        self.btn_pause = QPushButton("Pause")
+        self.btn_pause = make_button("Pause", icon_name="pause")
         self.btn_pause.clicked.connect(self._on_pause_clicked)
-        hdr.addWidget(self.btn_pause)
+        cmd_row.addWidget(self.btn_pause)
 
-        self.btn_resume = QPushButton("Resume")
-        self.btn_resume.setObjectName("PrimaryButton")
+        self.btn_resume = make_button("Resume", variant="primary", icon_name="run")
         self.btn_resume.clicked.connect(self._on_resume_clicked)
-        hdr.addWidget(self.btn_resume)
+        cmd_row.addWidget(self.btn_resume)
 
-        self.btn_stop = QPushButton("Stop Test")
-        self.btn_stop.setObjectName("DangerButton")
+        self.btn_stop = make_button("Stop Test", variant="danger", icon_name="halt")
         self.btn_stop.clicked.connect(self._on_stop_clicked)
-        hdr.addWidget(self.btn_stop)
+        cmd_row.addWidget(self.btn_stop)
 
-        self.btn_clear_fault = QPushButton("Clear Fault / Reset")
+        self.btn_clear_fault = make_button("Clear Fault", variant="warning", icon_name="reset")
         self.btn_clear_fault.clicked.connect(self._on_clear_fault_clicked)
-        hdr.addWidget(self.btn_clear_fault)
+        cmd_row.addWidget(self.btn_clear_fault)
 
-        self.btn_view_charts = QPushButton("View Plots (Step 4)")
+        cmd_row.addStretch(1)
+        self.btn_view_charts = make_button("Open Live Plots", icon_name="plot")
         self.btn_view_charts.clicked.connect(
             lambda: self.open_visualization_requested.emit(self._last_csv_path)
         )
-        hdr.addWidget(self.btn_view_charts)
-        root.addLayout(hdr)
+        cmd_row.addWidget(self.btn_view_charts)
+        root.addWidget(cmd_bar)
 
-        # Active profile / CSV summary strip
-        strip = QHBoxLayout()
-        self.lbl_exec_summary = QLabel("Profile: --- | Phase: IDLE | Log File: ---")
-        self.lbl_exec_summary.setStyleSheet("color: #cbd5e1; font-weight: 600;")
-        strip.addWidget(self.lbl_exec_summary, 1)
+        # Primary Engineering Readout Strip
+        strip = MeasurementStrip()
+        self.kpi_pack_v = strip.add_metric("Pack Voltage", "—", min_width=105)
+        self.kpi_curr = strip.add_metric("Current (+CHG/-DSG)", "—", min_width=118)
+        self.kpi_power = strip.add_metric("Power (Host-Derived)", "—", min_width=110)
+        self.kpi_temp = strip.add_metric("Max Temperature", "—", min_width=95)
+        self.kpi_elapsed = strip.add_metric("Elapsed Time", "0.0 s", min_width=90)
+        self.kpi_energy = strip.add_metric("Charge / Energy", "0.000 Ah / 0.00 Wh", compact=True, min_width=145, stretch=2)
+        self.kpi_phase = strip.add_metric("Phase", "IDLE", compact=True, min_width=138, stretch=2)
+        root.addWidget(strip)
 
-        self.lbl_state_pill = QLabel("DISCONNECTED")
-        self.lbl_state_pill.setStyleSheet(status_pill_style("idle"))
-        strip.addWidget(self.lbl_state_pill)
-        root.addLayout(strip)
+        # Data Logging Status & Readiness Strip
+        log_bar = QFrame()
+        log_bar.setObjectName("PanelSubtle")
+        lb_row = QHBoxLayout(log_bar)
+        lb_row.setContentsMargins(10, 5, 10, 5)
+        lb_row.setSpacing(10)
+        self.log_badge = StatusBadge("CSV Idle", "idle")
+        self.lbl_log_detail = QLabel("No active recording session")
+        self.lbl_log_detail.setObjectName("Readout")
+        self.lbl_gate_hint = QLabel("")
+        self.lbl_gate_hint.setObjectName("Caption")
+        lb_row.addWidget(self.log_badge)
+        lb_row.addWidget(self.lbl_log_detail, 1)
+        lb_row.addWidget(self.lbl_gate_hint)
+        root.addWidget(log_bar)
 
-        # 4-Column Instrument + Safety Shield Live Matrix
-        matrix = QGridLayout()
-        matrix.setSpacing(10)
+        # Requested vs Shielded vs Measured Setpoint Comparison + Instrument Overview Tabs
+        self.tabs = QTabWidget()
+        root.addWidget(self.tabs, 1)
 
-        # Card 1: BQ76952 Pack
-        grp_bms = QGroupBox("Pack & BQ76952 BMS")
+        # Tab 1: Setpoint Monitor & Compact Instrument Summary (scrollable at 1280x720)
+        mon_scroll = QScrollArea()
+        mon_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        mon_scroll.setWidgetResizable(True)
+        mon_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        tab_monitor = QWidget()
+        tm_lay = QVBoxLayout(tab_monitor)
+        tm_lay.setContentsMargins(10, 10, 10, 10)
+        tm_lay.setSpacing(10)
+
+        grp_sp = QGroupBox("Controller Command vs SafetyShield vs Hardware Measurement")
+        sp_lay = QVBoxLayout(grp_sp)
+        self.lbl_ctrl_meta = QLabel("Controller: None | SafetyShield: Clean")
+        self.lbl_ctrl_meta.setObjectName("Readout")
+        sp_lay.addWidget(self.lbl_ctrl_meta)
+
+        self.tbl_setpoints = QTableWidget(4, 5)
+        self.tbl_setpoints.setHorizontalHeaderLabels(
+            ["Parameter", "Requested", "SafetyShield", "Measured", "Shield Note"]
+        )
+        configure_table(self.tbl_setpoints, sortable=False, row_height=25)
+        self.tbl_setpoints.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tbl_setpoints.setFixedHeight(130)
+        hdr = self.tbl_setpoints.horizontalHeader()
+        for col_idx in range(5):
+            hdr.setSectionResizeMode(col_idx, QHeaderView.ResizeMode.Stretch)
+        for r_idx, title in enumerate(("Operating Mode", "Voltage (V)", "Current (A)", "Power (W)")):
+            self.tbl_setpoints.setItem(r_idx, 0, make_text_item(title))
+            for c_idx in range(1, 5):
+                self.tbl_setpoints.setItem(r_idx, c_idx, make_text_item("—"))
+        sp_lay.addWidget(self.tbl_setpoints)
+        tm_lay.addWidget(grp_sp)
+
+        # Compact 3-Column Instrument Detail Forms
+        inst_row = QHBoxLayout()
+        inst_row.setSpacing(10)
+
+        grp_bms = QGroupBox("BQ76952 Pack and Estimators")
         f_bms = QFormLayout(grp_bms)
-        self.lbl_bms_stack = QLabel("---")
-        self.lbl_bms_pack = QLabel("---")
-        self.lbl_bms_curr = QLabel("---")
-        self.lbl_bms_pwr = QLabel("--- (Host-Derived)")
-        self.lbl_bms_cells = QLabel("---")
-        self.lbl_bms_temp = QLabel("---")
-        self.lbl_bms_fets = QLabel("---")
-        self.lbl_bms_bal = QLabel("---")
-        self.lbl_bms_faults = QLabel("None")
-        f_bms.addRow("Stack Voltage:", self.lbl_bms_stack)
-        f_bms.addRow("Pack Voltage:", self.lbl_bms_pack)
-        f_bms.addRow("Pack Current (+CHG/-DSG):", self.lbl_bms_curr)
-        f_bms.addRow("Pack Power (Derived):", self.lbl_bms_pwr)
+        self.lbl_bms_cells = QLabel("—")
+        self.lbl_bms_fets = QLabel("—")
+        self.lbl_bms_bal = QLabel("None")
+        self.lbl_bms_faults = QLabel("Clear")
+        self.lbl_soc_est = QLabel("—")
+        self.lbl_soh_conf = QLabel("—")
+        for w in (self.lbl_bms_cells, self.lbl_bms_fets, self.lbl_bms_bal, self.lbl_bms_faults, self.lbl_soc_est, self.lbl_soh_conf):
+            w.setObjectName("Readout")
+            w.setWordWrap(True)
         f_bms.addRow("Min / Max / Delta Cell:", self.lbl_bms_cells)
-        f_bms.addRow("Max / IC Temp:", self.lbl_bms_temp)
-        f_bms.addRow("FET Status:", self.lbl_bms_fets)
+        f_bms.addRow("Hardware FETs:", self.lbl_bms_fets)
         f_bms.addRow("Balancing Cells:", self.lbl_bms_bal)
-        f_bms.addRow("BMS Alerts / Faults:", self.lbl_bms_faults)
-        matrix.addWidget(grp_bms, 0, 0)
+        f_bms.addRow("Alerts / Faults:", self.lbl_bms_faults)
+        f_bms.addRow("SOC Estimators:", self.lbl_soc_est)
+        f_bms.addRow("SOH / Confidence:", self.lbl_soh_conf)
+        inst_row.addWidget(grp_bms, 1)
 
-        # Card 2: Charger (OWON SPE6103)
         grp_chg = QGroupBox("Charger (OWON SPE6103)")
         f_chg = QFormLayout(grp_chg)
-        self.lbl_chg_conn = QLabel("---")
-        self.lbl_chg_out = QLabel("---")
-        self.lbl_chg_meas = QLabel("---")
-        self.lbl_chg_set = QLabel("---")
-        self.lbl_chg_prot = QLabel("---")
-        self.lbl_chg_fault = QLabel("None")
-        f_chg.addRow("Connection / Age:", self.lbl_chg_conn)
-        f_chg.addRow("Output / Mode:", self.lbl_chg_out)
+        self.lbl_chg_state = QLabel("—")
+        self.lbl_chg_meas = QLabel("—")
+        self.lbl_chg_set = QLabel("—")
+        self.lbl_chg_lim = QLabel("—")
+        self.lbl_chg_fault = QLabel("Clear")
+        for w in (self.lbl_chg_state, self.lbl_chg_meas, self.lbl_chg_set, self.lbl_chg_lim, self.lbl_chg_fault):
+            w.setObjectName("Readout")
+            w.setWordWrap(True)
+        f_chg.addRow("Output / Mode:", self.lbl_chg_state)
         f_chg.addRow("Measured V / I / P:", self.lbl_chg_meas)
         f_chg.addRow("Setpoints (V / I):", self.lbl_chg_set)
-        f_chg.addRow("OVP / OCP Limits:", self.lbl_chg_prot)
-        f_chg.addRow("Charger Faults:", self.lbl_chg_fault)
-        matrix.addWidget(grp_chg, 0, 1)
+        f_chg.addRow("OVP / OCP:", self.lbl_chg_lim)
+        f_chg.addRow("Charger Fault:", self.lbl_chg_fault)
+        inst_row.addWidget(grp_chg, 1)
 
-        # Card 3: Electronic Load (Atorch DL24P)
-        grp_load = QGroupBox("Electronic Load (Atorch DL24P)")
-        f_load = QFormLayout(grp_load)
-        self.lbl_load_conn = QLabel("---")
-        self.lbl_load_in = QLabel("---")
-        self.lbl_load_meas = QLabel("---")
-        self.lbl_load_set = QLabel("---")
-        self.lbl_load_prot = QLabel("---")
-        self.lbl_load_therm = QLabel("---")
-        self.lbl_load_fault = QLabel("None")
-        f_load.addRow("Connection / Age:", self.lbl_load_conn)
-        f_load.addRow("Input / Mode:", self.lbl_load_in)
-        f_load.addRow("Measured V / I / P / R:", self.lbl_load_meas)
-        f_load.addRow("Setpoint:", self.lbl_load_set)
-        f_load.addRow("OVP / OCP / OPP / UVP:", self.lbl_load_prot)
-        f_load.addRow("MOS / NTC / Fan RPM:", self.lbl_load_therm)
-        f_load.addRow("Load Faults:", self.lbl_load_fault)
-        matrix.addWidget(grp_load, 1, 0)
+        grp_ld = QGroupBox("Electronic Load (Atorch DL24P)")
+        f_ld = QFormLayout(grp_ld)
+        self.lbl_ld_state = QLabel("—")
+        self.lbl_ld_meas = QLabel("—")
+        self.lbl_ld_lim = QLabel("—")
+        self.lbl_ld_therm = QLabel("—")
+        self.lbl_ld_fault = QLabel("Clear")
+        for w in (self.lbl_ld_state, self.lbl_ld_meas, self.lbl_ld_lim, self.lbl_ld_therm, self.lbl_ld_fault):
+            w.setObjectName("Readout")
+            w.setWordWrap(True)
+        f_ld.addRow("Input / Mode:", self.lbl_ld_state)
+        f_ld.addRow("Measured V / I / P / R:", self.lbl_ld_meas)
+        f_ld.addRow("OVP / OCP / OPP / UVP:", self.lbl_ld_lim)
+        f_ld.addRow("MOS / NTC / Fan:", self.lbl_ld_therm)
+        f_ld.addRow("Load Fault:", self.lbl_ld_fault)
+        inst_row.addWidget(grp_ld, 1)
 
-        # Card 4: Controller, Safety Shield & Estimators
-        grp_ctrl = QGroupBox("Controller, Safety Shield & State Estimators")
-        f_ctrl = QFormLayout(grp_ctrl)
-        self.lbl_ctrl_name = QLabel("---")
-        self.lbl_ctrl_req = QLabel("---")
-        self.lbl_ctrl_app = QLabel("---")
-        self.lbl_shield_stat = QLabel("CLEAN")
-        self.lbl_ah_wh = QLabel("0.000 Ah / 0.000 Wh")
-        self.lbl_soc_est = QLabel("CC: --- | OCV: --- | EKF: --- | UKF: ---")
-        self.lbl_soh_conf = QLabel("SOH: --- | Conf: ---")
-        f_ctrl.addRow("Active Controller:", self.lbl_ctrl_name)
-        f_ctrl.addRow("Requested Command:", self.lbl_ctrl_req)
-        f_ctrl.addRow("Applied (Shielded):", self.lbl_ctrl_app)
-        f_ctrl.addRow("Safety Intervention:", self.lbl_shield_stat)
-        f_ctrl.addRow("Accumulated Ah / Wh:", self.lbl_ah_wh)
-        f_ctrl.addRow("SOC Estimators (%):", self.lbl_soc_est)
-        f_ctrl.addRow("SOH / Confidence:", self.lbl_soh_conf)
-        matrix.addWidget(grp_ctrl, 1, 1)
+        tm_lay.addLayout(inst_row, 1)
+        mon_scroll.setWidget(tab_monitor)
+        self.tabs.addTab(mon_scroll, "Live Setpoint and Instrument Monitor")
 
-        root.addLayout(matrix)
-
-        # Bottom Tabs: Event Log & Simulation Fault Injector
-        bottom_tabs = QTabWidget()
-        root.addWidget(bottom_tabs, 1)
-
-        # Tab 1: Live Event & Fault Log
+        # Tab 2: Filterable / Searchable Event Log
         tab_events = QWidget()
         ev_lay = QVBoxLayout(tab_events)
-        ev_hdr = QHBoxLayout()
-        ev_hdr.addWidget(QLabel("Timestamped safety interventions, state transitions, and faults:"))
-        ev_hdr.addStretch(1)
-        btn_refresh_ev = QPushButton("Sync History")
-        btn_refresh_ev.clicked.connect(self.reload_event_history)
-        ev_hdr.addWidget(btn_refresh_ev)
-        ev_lay.addLayout(ev_hdr)
+        ev_lay.setContentsMargins(10, 10, 10, 10)
+        ev_bar = QHBoxLayout()
+        ev_bar.addWidget(QLabel("Filter Severity:"))
+        self.cmb_ev_sev = QComboBox()
+        self.cmb_ev_sev.addItems(["All", "INFO", "WARNING", "SAFETY", "FAULT", "CRITICAL"])
+        self.cmb_ev_sev.currentTextChanged.connect(lambda _: self._apply_event_filter())
+        ev_bar.addWidget(self.cmb_ev_sev)
+
+        ev_bar.addWidget(QLabel("Search:"))
+        self.ed_ev_search = QLineEdit()
+        self.ed_ev_search.setPlaceholderText("Filter by category, source, or message...")
+        self.ed_ev_search.textChanged.connect(lambda _: self._apply_event_filter())
+        ev_bar.addWidget(self.ed_ev_search, 1)
+
+        btn_sync_ev = make_button("Sync History", icon_name="refresh")
+        btn_sync_ev.clicked.connect(self.reload_event_history)
+        ev_bar.addWidget(btn_sync_ev)
+        ev_lay.addLayout(ev_bar)
 
         self.tbl_events = QTableWidget(0, 5)
-        self.tbl_events.setHorizontalHeaderLabels(["UTC Time", "Severity", "Category", "Source", "Message"])
-        self.tbl_events.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_events.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_events.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_events.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_events.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self.tbl_events.verticalHeader().setVisible(False)
-        self.tbl_events.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.tbl_events.setAlternatingRowColors(True)
-        ev_lay.addWidget(self.tbl_events)
-        bottom_tabs.addTab(tab_events, "Event & Safety Fault Log")
+        self.tbl_events.setHorizontalHeaderLabels(["UTC Timestamp", "Severity", "Category", "Source", "Message"])
+        configure_table(self.tbl_events, sortable=False, row_height=25)
+        ev_lay.addWidget(self.tbl_events, 1)
+        self.tabs.addTab(tab_events, "Event and Safety Fault Log")
 
-        # Tab 2: Simulation Fault Injector
+        # Tab 3: Simulation Fault Injector
         self.tab_fault_inj = self._build_fault_injector_tab()
-        bottom_tabs.addTab(self.tab_fault_inj, "Simulation Fault Injector")
+        self.tabs.addTab(self.tab_fault_inj, "Simulation Fault Injector")
 
         self.reload_event_history()
         self.update_state(self.app_mgr.test_engine.state.value)
@@ -226,20 +269,19 @@ class ExecutionPage(QWidget):
     def _build_fault_injector_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
 
-        self.lbl_inj_notice = QLabel(
-            "Simulation Mode must be enabled in Step 0 to inject simulated faults."
-        )
-        self.lbl_inj_notice.setStyleSheet("color: #fbbf24; font-weight: 600;")
+        self.lbl_inj_notice = QLabel("Enable Simulation Mode in Connections to inject simulated hardware faults.")
         lay.addWidget(self.lbl_inj_notice)
 
         grid = QGridLayout()
         self.chk_inj_chg_disc = QCheckBox("Disconnect Charger")
         self.chk_inj_load_disc = QCheckBox("Disconnect Electronic Load")
         self.chk_inj_bms_fail = QCheckBox("BQ76952 I2C Comm Failure")
-        self.chk_inj_fet_fault = QCheckBox("Force FET / Hardware Fault")
+        self.chk_inj_fet_fault = QCheckBox("Force FET Hardware Fault")
         self.chk_inj_invalid = QCheckBox("Force Invalid / NaN Measurement")
-        self.chk_inj_freeze = QCheckBox("Freeze Telemetry (Stale Watchdog Test)")
+        self.chk_inj_freeze = QCheckBox("Freeze Telemetry (Stale Watchdog)")
 
         grid.addWidget(self.chk_inj_chg_disc, 0, 0)
         grid.addWidget(self.chk_inj_load_disc, 0, 1)
@@ -265,7 +307,7 @@ class ExecutionPage(QWidget):
         self.sp_inj_oc.setRange(-30.0, 30.0)
         self.sp_inj_oc.setValue(18.0)
 
-        self.chk_inj_ot = QCheckBox("Force Overtemperature (C):")
+        self.chk_inj_ot = QCheckBox("Force Overtemperature (°C):")
         self.sp_inj_ot = QDoubleSpinBox()
         self.sp_inj_ot.setRange(20.0, 120.0)
         self.sp_inj_ot.setValue(72.0)
@@ -278,16 +320,14 @@ class ExecutionPage(QWidget):
         grid.addWidget(self.sp_inj_oc, 3, 1)
         grid.addWidget(self.chk_inj_ot, 3, 2)
         grid.addWidget(self.sp_inj_ot, 3, 3)
-
         lay.addLayout(grid)
 
         btn_row = QHBoxLayout()
-        self.btn_apply_faults = QPushButton("Apply Injected Faults")
-        self.btn_apply_faults.setObjectName("DangerButton")
+        self.btn_apply_faults = make_button("Apply Injected Faults", variant="danger", icon_name="warning")
         self.btn_apply_faults.clicked.connect(self._apply_fault_injection)
         btn_row.addWidget(self.btn_apply_faults)
 
-        self.btn_reset_faults = QPushButton("Reset All Simulated Faults")
+        self.btn_reset_faults = make_button("Reset Simulated Faults", icon_name="reset")
         self.btn_reset_faults.clicked.connect(self._reset_fault_injection)
         btn_row.addWidget(self.btn_reset_faults)
         btn_row.addStretch(1)
@@ -298,32 +338,19 @@ class ExecutionPage(QWidget):
     def _sync_fault_injector_enabled(self) -> None:
         sim = self.app_mgr.devices.simulation_mode and self.app_mgr.devices.simulation_rig is not None
         for w in (
-            self.chk_inj_chg_disc,
-            self.chk_inj_load_disc,
-            self.chk_inj_bms_fail,
-            self.chk_inj_fet_fault,
-            self.chk_inj_invalid,
-            self.chk_inj_freeze,
-            self.chk_inj_ov,
-            self.sp_inj_ov,
-            self.chk_inj_uv,
-            self.sp_inj_uv,
-            self.chk_inj_oc,
-            self.sp_inj_oc,
-            self.chk_inj_ot,
-            self.sp_inj_ot,
-            self.btn_apply_faults,
-            self.btn_reset_faults,
+            self.chk_inj_chg_disc, self.chk_inj_load_disc, self.chk_inj_bms_fail,
+            self.chk_inj_fet_fault, self.chk_inj_invalid, self.chk_inj_freeze,
+            self.chk_inj_ov, self.sp_inj_ov, self.chk_inj_uv, self.sp_inj_uv,
+            self.chk_inj_oc, self.sp_inj_oc, self.chk_inj_ot, self.sp_inj_ot,
+            self.btn_apply_faults, self.btn_reset_faults,
         ):
             w.setEnabled(sim)
         self.lbl_inj_notice.setText(
-            "Simulation Mode ACTIVE — faults below act directly on the coupled simulated battery/instruments."
+            "Simulation Mode Active — injected faults drive the coupled mock battery and instruments."
             if sim
-            else "Real Hardware Mode active — Fault Injection is disabled for hardware safety."
+            else "Real Hardware Mode Active — simulated fault injection is locked out for equipment safety."
         )
-        self.lbl_inj_notice.setStyleSheet(
-            "color: #38bdf8; font-weight: 600;" if sim else "color: #94a3b8; font-weight: 600;"
-        )
+        apply_tone(self.lbl_inj_notice, "info" if sim else "idle")
 
     def _apply_fault_injection(self) -> None:
         rig = self.app_mgr.devices.simulation_rig
@@ -353,16 +380,9 @@ class ExecutionPage(QWidget):
             return
         rig.reset_faults()
         for cb in (
-            self.chk_inj_chg_disc,
-            self.chk_inj_load_disc,
-            self.chk_inj_bms_fail,
-            self.chk_inj_fet_fault,
-            self.chk_inj_invalid,
-            self.chk_inj_freeze,
-            self.chk_inj_ov,
-            self.chk_inj_uv,
-            self.chk_inj_oc,
-            self.chk_inj_ot,
+            self.chk_inj_chg_disc, self.chk_inj_load_disc, self.chk_inj_bms_fail,
+            self.chk_inj_fet_fault, self.chk_inj_invalid, self.chk_inj_freeze,
+            self.chk_inj_ov, self.chk_inj_uv, self.chk_inj_oc, self.chk_inj_ot,
         ):
             cb.setChecked(False)
         self.app_mgr.events.emit(
@@ -371,6 +391,43 @@ class ExecutionPage(QWidget):
             "Cleared all simulated fault injections.",
             source="ui.execution",
         )
+
+    def set_readiness(self, checklist: Optional[PreTestChecklistResult]) -> None:
+        self._last_readiness = checklist
+        self.update_state(self.app_mgr.test_engine.state.value)
+
+    def _refresh_gate_hint(self, state_str: str) -> None:
+        """Display start-gate readiness only when idle/completed; show execution status while running."""
+        if state_str in (TestState.RUNNING.value, TestState.PAUSING.value, TestState.PAUSED.value, TestState.ARMED.value):
+            self.lbl_gate_hint.setText("Execution active — hardware and software interlocks armed")
+            apply_tone(self.lbl_gate_hint, "ok")
+            return
+        if state_str in (TestState.FAULT.value, TestState.ESTOP.value):
+            self.lbl_gate_hint.setText("Outputs de-energized — inspect fault and clear when safe")
+            apply_tone(self.lbl_gate_hint, "err")
+            return
+        checklist = self._last_readiness
+        if checklist is None:
+            self.lbl_gate_hint.setText("")
+        elif checklist.ready:
+            self.lbl_gate_hint.setText("Preflight 12/12 passed")
+            apply_tone(self.lbl_gate_hint, "ok")
+        else:
+            self.lbl_gate_hint.setText(f"Start blocked: {checklist.blocking_reasons[0]}")
+            apply_tone(self.lbl_gate_hint, "err")
+
+    def logging_status(self) -> str:
+        """Concise bottom-statusbar string derived from live CSV writer state."""
+        eng = self.app_mgr.test_engine
+        writer = eng._csv_writer
+        if writer is not None and writer.is_open:
+            err = writer.last_error
+            if err:
+                return f"CSV Error: {err}"
+            return f"Recording: {writer.csv_path.name} ({writer.row_count} rows)"
+        if self._last_csv_path:
+            return f"CSV Idle (Last: {self._last_csv_path.split('/')[-1].split(chr(92))[-1]})"
+        return "CSV Idle"
 
     def _on_start_clicked(self) -> None:
         checklist = self.app_mgr.test_engine.evaluate_pretest_checklist(
@@ -404,14 +461,12 @@ class ExecutionPage(QWidget):
         self._dispatcher.run("stop_test", self.app_mgr.test_engine.stop_test)
 
     def _on_clear_fault_clicked(self) -> None:
-        ans = QMessageBox.question(
+        if confirm_hazardous_action(
             self,
-            "Clear Fault / Reset E-STOP",
-            "Confirm that instruments are physically safe and acknowledge fault/E-STOP reset?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if ans == QMessageBox.StandardButton.Yes:
-            self.app_mgr.test_engine.reset_from_fault_or_estop("Cleared from Step 3 Execution Page")
+            "Clear Fault and Reset E-STOP",
+            "Confirm hardware has been physically inspected and is safe to reset latched state?",
+        ):
+            self.app_mgr.test_engine.reset_from_fault_or_estop("Cleared from Execution workspace")
 
     def _on_task_completed(self, task_name: str, result: object) -> None:
         if task_name == "start_test" and result is not None:
@@ -423,163 +478,216 @@ class ExecutionPage(QWidget):
         self.update_state(self.app_mgr.test_engine.state.value)
 
     def update_state(self, state_str: str) -> None:
-        self.lbl_state_pill.setText(state_str)
-        kind = "idle"
-        if state_str in (TestState.RUNNING.value, TestState.COMPLETED.value):
-            kind = "ok"
-        elif state_str in (TestState.PAUSING.value, TestState.PAUSED.value, TestState.PRECHECK.value, TestState.ARMED.value):
-            kind = "warn"
-        elif state_str in (TestState.FAULT.value, TestState.ESTOP.value):
-            kind = "err"
-        self.lbl_state_pill.setStyleSheet(status_pill_style(kind))
+        tone_kind = (
+            "ok"
+            if state_str in (TestState.RUNNING.value, TestState.COMPLETED.value)
+            else ("warn" if state_str in (TestState.PAUSING.value, TestState.PAUSED.value, TestState.PRECHECK.value, TestState.ARMED.value)
+                  else ("err" if state_str in (TestState.FAULT.value, TestState.ESTOP.value) else "idle"))
+        )
+        self.state_badge.set_status(state_str.title(), tone_kind)
 
-        can_start = state_str in (TestState.IDLE.value, TestState.COMPLETED.value)
-        is_running = state_str == TestState.RUNNING.value
-        is_paused = state_str == TestState.PAUSED.value
-        can_stop = state_str in (TestState.RUNNING.value, TestState.PAUSING.value, TestState.PAUSED.value)
-        can_clear = state_str in (TestState.FAULT.value, TestState.ESTOP.value)
-
+        gate_ok = True if self._last_readiness is None else self._last_readiness.ready
+        can_start = state_str in (TestState.IDLE.value, TestState.COMPLETED.value) and gate_ok
         self.btn_start.setEnabled(can_start)
-        self.btn_pause.setEnabled(is_running)
-        self.btn_resume.setEnabled(is_paused)
-        self.btn_stop.setEnabled(can_stop)
-        self.btn_clear_fault.setEnabled(can_clear)
+        if not gate_ok and self._last_readiness:
+            self.btn_start.setToolTip("Blocked: " + self._last_readiness.blocking_reasons[0])
+        else:
+            self.btn_start.setToolTip("Start configured test profile")
+
+        self.btn_pause.setEnabled(state_str == TestState.RUNNING.value)
+        self.btn_resume.setEnabled(state_str == TestState.PAUSED.value)
+        self.btn_stop.setEnabled(state_str in (TestState.RUNNING.value, TestState.PAUSING.value, TestState.PAUSED.value))
+        self.btn_clear_fault.setEnabled(state_str in (TestState.FAULT.value, TestState.ESTOP.value))
+        self._refresh_gate_hint(state_str)
         self._sync_fault_injector_enabled()
 
     def update_snapshot(self, snap: SystemSnapshot) -> None:
         tp = self.app_mgr.active_test
+        writer = self.app_mgr.test_engine._csv_writer
         csv_p = self.app_mgr.test_engine.current_csv_path
         if csv_p is not None:
             self._last_csv_path = str(csv_p)
-        csv_name = csv_p.name if csv_p is not None else "Not recording"
-        self.lbl_exec_summary.setText(
-            f"Profile: {tp.display_name} ({tp.operation_mode}) | Phase: {snap.active_phase} | "
-            f"Elapsed: {snap.elapsed_test_s:.1f} s | Log: {csv_name}"
-        )
 
-        # BMS
-        self.lbl_bms_stack.setText(_fmt(snap.stack_voltage_v, 3, " V"))
-        self.lbl_bms_pack.setText(_fmt(snap.pack_voltage_v, 3, " V"))
-        self.lbl_bms_curr.setText(_fmt(snap.pack_current_a, 3, " A"))
-        self.lbl_bms_pwr.setText(
-            f"{snap.pack_power_w:.2f} W (Host-Derived)" if snap.pack_power_w is not None else "---"
+        # Logging status derived accurately from writer state (never confuses idle with active recording)
+        if writer is not None and writer.is_open:
+            if writer.last_error:
+                self.log_badge.set_status("CSV Error", "err")
+                self.lbl_log_detail.setText(writer.last_error)
+            else:
+                self.log_badge.set_status("Recording", "ok")
+                self.lbl_log_detail.setText(
+                    f"{writer.csv_path.name}  |  {writer.row_count} sample(s)  |  Interval {tp.sampling_interval_s:.2f} s"
+                )
+        else:
+            self.log_badge.set_status("CSV Idle", "idle")
+            if self._last_csv_path:
+                from pathlib import Path
+
+                self.lbl_log_detail.setText(f"Completed file: {Path(self._last_csv_path).name}")
+            else:
+                self.lbl_log_detail.setText("Waiting to start test recording")
+
+        # KPI Strip
+        self.kpi_pack_v.set_value(format_engineering(snap.stack_voltage_v, 3, " V"), "info" if snap.stack_voltage_v is not None else "idle")
+        self.kpi_curr.set_value(
+            format_engineering(snap.pack_current_a, 3, " A", signed=True),
+            "ok" if snap.pack_current_a is not None else "idle",
         )
+        self.kpi_power.set_value(format_engineering(snap.pack_power_w, 2, " W"))
+        self.kpi_temp.set_value(format_engineering(snap.max_temp_c, 1, " °C"))
+        self.kpi_elapsed.set_value(f"{snap.elapsed_test_s:.1f} s")
+        self.kpi_energy.set_value(f"{snap.accumulated_charge_ah:.4f} Ah / {snap.accumulated_energy_wh:.2f} Wh")
+        self.kpi_phase.set_value(snap.active_phase or "IDLE")
+
+        # Setpoint Monitor Table (Requested vs SafetyShield vs Measured)
+        c_str = f"{snap.controller_name or 'None'}"
+        if snap.controller_version:
+            c_str += f" v{snap.controller_version}"
+        if snap.controller_exec_time_ms is not None:
+            c_str += f" ({snap.controller_exec_time_ms:.2f} ms)"
+        shield_str = f"INTERVENED: {snap.safety_intervention_reason}" if snap.safety_modified else "CLEAN"
+        self.lbl_ctrl_meta.setText(f"Controller: {c_str}   |   SafetyShield: {shield_str}")
+        apply_tone(self.lbl_ctrl_meta, "warn" if snap.safety_modified else "idle")
+
+        is_chg = snap.operating_mode in ("CC_CHARGE", "CV_CHARGE", "CHARGE")
+        is_dsg = snap.operating_mode in ("CC_DISCHARGE", "CV_DISCHARGE", "CP_DISCHARGE", "DISCHARGE")
+        meas_v = snap.charger_voltage_v if is_chg else (snap.load_voltage_v if is_dsg else snap.stack_voltage_v)
+        meas_i = snap.charger_current_a if is_chg else (snap.load_current_a if is_dsg else snap.pack_current_a)
+        meas_p = snap.charger_power_w if is_chg else (snap.load_power_w if is_dsg else snap.pack_power_w)
+
+        sp_rows = [
+            (snap.requested_mode or "IDLE", snap.operating_mode or "IDLE",
+             snap.charger_mode if is_chg else (snap.load_mode if is_dsg else "Idle"),
+             snap.safety_intervention_reason if snap.safety_modified else "Match"),
+            (format_engineering(snap.requested_voltage_v, 3, " V"),
+             format_engineering(snap.applied_voltage_v, 3, " V"),
+             format_engineering(meas_v, 3, " V"),
+             "Clamped" if snap.safety_modified else "Nominal"),
+            (format_engineering(snap.requested_current_a, 3, " A"),
+             format_engineering(snap.applied_current_a, 3, " A"),
+             format_engineering(meas_i, 3, " A"),
+             "Clamped" if snap.safety_modified else "Nominal"),
+            (format_engineering(snap.requested_power_w, 2, " W"),
+             format_engineering(snap.applied_power_w, 2, " W"),
+             format_engineering(meas_p, 2, " W"),
+             "Nominal"),
+        ]
+        for r_idx, cols in enumerate(sp_rows):
+            for c_idx, txt in enumerate(cols):
+                it = self.tbl_setpoints.item(r_idx, c_idx + 1)
+                if it is not None:
+                    it.setText(txt)
+
+        # Instrument Detail Tabs
         self.lbl_bms_cells.setText(
-            f"{_fmt(snap.min_cell_voltage_v, 4)} / {_fmt(snap.max_cell_voltage_v, 4)} / "
-            f"{_fmt(snap.cell_delta_v, 4, ' V')}"
-        )
-        self.lbl_bms_temp.setText(
-            f"{_fmt(snap.max_temp_c, 1, ' °C')} (IC: {_fmt(snap.internal_temp_c, 1, ' °C')})"
+            f"{format_engineering(snap.min_cell_voltage_v, 4)} / "
+            f"{format_engineering(snap.max_cell_voltage_v, 4)} / "
+            f"{format_engineering(snap.cell_delta_v, 4, ' V')}"
         )
         self.lbl_bms_fets.setText(
             f"EN={snap.fet_en} CHG={snap.chg_fet_on} DSG={snap.dsg_fet_on} "
             f"PCHG={snap.pchg_fet_on} PDSG={snap.pdsg_fet_on}"
         )
-        self.lbl_bms_bal.setText(
-            ", ".join(f"C{c}" for c in snap.balancing_cells) if snap.balancing_cells else "None"
-        )
+        self.lbl_bms_bal.setText(", ".join(f"C{c}" for c in snap.balancing_cells) if snap.balancing_cells else "None")
         faults = list(snap.bms_safety_faults) + list(snap.bms_pf_faults)
-        self.lbl_bms_faults.setText(", ".join(faults) if faults else (
-            f"Alerts: {', '.join(snap.bms_safety_alerts)}" if snap.bms_safety_alerts else "Clear"
-        ))
-        self.lbl_bms_faults.setStyleSheet("color: #fca5a5; font-weight: 700;" if faults else "color: #4ade80;")
-
-        # Charger
-        self.lbl_chg_conn.setText(f"{snap.charger_connection} ({_fmt(snap.charger_data_age_s, 1, ' s')})")
-        self.lbl_chg_out.setText(
-            f"{'ON' if snap.charger_output_enabled else 'OFF'} | {snap.charger_mode or '---'}"
+        self.lbl_bms_faults.setText(
+            ", ".join(faults) if faults else (f"Alerts: {', '.join(snap.bms_safety_alerts)}" if snap.bms_safety_alerts else "Clear")
         )
-        self.lbl_chg_meas.setText(
-            f"{_fmt(snap.charger_voltage_v, 3, 'V')} / {_fmt(snap.charger_current_a, 3, 'A')} / {_fmt(snap.charger_power_w, 2, 'W')}"
-        )
-        self.lbl_chg_set.setText(
-            f"{_fmt(snap.charger_set_voltage_v, 3, 'V')} / {_fmt(snap.charger_set_current_a, 3, 'A')}"
-        )
-        self.lbl_chg_prot.setText(
-            f"OVP={_fmt(snap.charger_ovp_v, 2, 'V')} OCP={_fmt(snap.charger_ocp_a, 2, 'A')}"
-        )
-        self.lbl_chg_fault.setText(snap.charger_fault_summary or ("FAULT" if snap.charger_fault_active else "Clear"))
-        self.lbl_chg_fault.setStyleSheet("color: #fca5a5;" if snap.charger_fault_active else "color: #4ade80;")
-
-        # Load
-        self.lbl_load_conn.setText(f"{snap.load_connection} ({_fmt(snap.load_data_age_s, 1, ' s')})")
-        self.lbl_load_in.setText(
-            f"{'ON' if snap.load_input_enabled else 'OFF'} | {snap.load_mode or '---'}"
-        )
-        self.lbl_load_meas.setText(
-            f"{_fmt(snap.load_voltage_v, 3, 'V')} / {_fmt(snap.load_current_a, 3, 'A')} / "
-            f"{_fmt(snap.load_power_w, 2, 'W')} / {_fmt(snap.load_resistance_ohm, 2, 'Ω')}"
-        )
-        self.lbl_load_set.setText(_fmt(snap.load_setpoint, 3))
-        self.lbl_load_prot.setText(
-            f"{_fmt(snap.load_ovp_v, 1, 'V')} / {_fmt(snap.load_ocp_a, 1, 'A')} / "
-            f"{_fmt(snap.load_opp_w, 1, 'W')} / UVP={_fmt(snap.load_uvp_v, 2, 'V')}"
-        )
-        self.lbl_load_therm.setText(
-            f"{_fmt(snap.load_mos_temp_c, 1, '°C')} / {_fmt(snap.load_ntc_temp_c, 1, '°C')} / "
-            f"{snap.load_fan_rpm if snap.load_fan_rpm is not None else '---'} RPM"
-        )
-        self.lbl_load_fault.setText(snap.load_fault_summary or ("FAULT" if snap.load_fault_active else "Clear"))
-        self.lbl_load_fault.setStyleSheet("color: #fca5a5;" if snap.load_fault_active else "color: #4ade80;")
-
-        # Controller, Shield & Estimators
-        c_str = snap.controller_name or "---"
-        if snap.controller_version:
-            c_str += f" v{snap.controller_version}"
-        if snap.controller_exec_time_ms is not None:
-            c_str += f" ({snap.controller_exec_time_ms:.2f} ms)"
-        self.lbl_ctrl_name.setText(c_str)
-        self.lbl_ctrl_req.setText(
-            f"{snap.requested_mode or '---'} V={_fmt(snap.requested_voltage_v, 3)} I={_fmt(snap.requested_current_a, 3)} P={_fmt(snap.requested_power_w, 1)}"
-        )
-        self.lbl_ctrl_app.setText(
-            f"V={_fmt(snap.applied_voltage_v, 3)} I={_fmt(snap.applied_current_a, 3)} P={_fmt(snap.applied_power_w, 1)}"
-        )
-        if snap.safety_modified:
-            self.lbl_shield_stat.setText(f"INTERVENED: {snap.safety_intervention_reason}")
-            self.lbl_shield_stat.setStyleSheet("color: #fbbf24; font-weight: 700;")
-        else:
-            self.lbl_shield_stat.setText("CLEAN (Unmodified)")
-            self.lbl_shield_stat.setStyleSheet("color: #4ade80; font-weight: 700;")
-
-        self.lbl_ah_wh.setText(
-            f"{snap.accumulated_charge_ah:.4f} Ah / {snap.accumulated_energy_wh:.3f} Wh"
-        )
+        apply_tone(self.lbl_bms_faults, "err" if faults else ("warn" if snap.bms_safety_alerts else "ok"))
         self.lbl_soc_est.setText(
-            f"CC:{_fmt(snap.soc_coulomb_pct, 1, '%')} OCV:{_fmt(snap.soc_ocv_pct, 1, '%')} "
-            f"EKF:{_fmt(snap.soc_ekf_pct, 1, '%')} UKF:{_fmt(snap.soc_ukf_pct, 1, '%')} "
-            f"ML:{_fmt(snap.soc_ml_pct, 1, '%')}"
+            f"CC {format_engineering(snap.soc_coulomb_pct, 1, '%')} · "
+            f"OCV {format_engineering(snap.soc_ocv_pct, 1, '%')} · "
+            f"EKF {format_engineering(snap.soc_ekf_pct, 1, '%')} · "
+            f"UKF {format_engineering(snap.soc_ukf_pct, 1, '%')} · "
+            f"ML {format_engineering(snap.soc_ml_pct, 1, '%')}"
         )
         self.lbl_soh_conf.setText(
-            f"SOH: {_fmt(snap.soh_pct, 1, '%')} | Conf: {_fmt(snap.estimator_confidence, 2)} | {snap.estimator_model_version}"
+            f"SOH {format_engineering(snap.soh_pct, 1, '%')} · Conf {format_engineering(snap.estimator_confidence, 2)}"
         )
 
+        self.lbl_chg_state.setText(f"{'ON' if snap.charger_output_enabled else 'OFF'} | {snap.charger_mode or '—'}")
+        self.lbl_chg_meas.setText(
+            f"{format_engineering(snap.charger_voltage_v, 3, 'V')} / "
+            f"{format_engineering(snap.charger_current_a, 3, 'A')} / "
+            f"{format_engineering(snap.charger_power_w, 2, 'W')}"
+        )
+        self.lbl_chg_set.setText(
+            f"{format_engineering(snap.charger_set_voltage_v, 3, 'V')} / {format_engineering(snap.charger_set_current_a, 3, 'A')}"
+        )
+        self.lbl_chg_lim.setText(
+            f"OVP {format_engineering(snap.charger_ovp_v, 2, 'V')} · OCP {format_engineering(snap.charger_ocp_a, 2, 'A')}"
+        )
+        self.lbl_chg_fault.setText(snap.charger_fault_summary or ("Fault" if snap.charger_fault_active else "Clear"))
+        apply_tone(self.lbl_chg_fault, "err" if snap.charger_fault_active else "ok")
+
+        self.lbl_ld_state.setText(f"{'ON' if snap.load_input_enabled else 'OFF'} | {snap.load_mode or '—'}")
+        self.lbl_ld_meas.setText(
+            f"{format_engineering(snap.load_voltage_v, 3, 'V')} / "
+            f"{format_engineering(snap.load_current_a, 3, 'A')} / "
+            f"{format_engineering(snap.load_power_w, 2, 'W')} / "
+            f"{format_engineering(snap.load_resistance_ohm, 2, 'Ω')}"
+        )
+        self.lbl_ld_lim.setText(
+            f"{format_engineering(snap.load_ovp_v, 1, 'V')} / {format_engineering(snap.load_ocp_a, 1, 'A')} / "
+            f"{format_engineering(snap.load_opp_w, 1, 'W')} / UVP {format_engineering(snap.load_uvp_v, 2, 'V')}"
+        )
+        self.lbl_ld_therm.setText(
+            f"MOS {format_engineering(snap.load_mos_temp_c, 1, '°C')} · NTC {format_engineering(snap.load_ntc_temp_c, 1, '°C')} · "
+            f"{snap.load_fan_rpm if snap.load_fan_rpm is not None else '—'} RPM"
+        )
+        self.lbl_ld_fault.setText(snap.load_fault_summary or ("Fault" if snap.load_fault_active else "Clear"))
+        apply_tone(self.lbl_ld_fault, "err" if snap.load_fault_active else "ok")
+
     def reload_event_history(self) -> None:
+        self._event_cache = list(self.app_mgr.events.get_events(limit=300))
         self.tbl_events.setRowCount(0)
-        for evt in self.app_mgr.events.get_events(limit=250):
-            self.append_event(evt)
+        for evt in self._event_cache:
+            self._insert_event_row(evt)
+        self._apply_event_filter()
 
     def append_event(self, evt: object) -> None:
         if not isinstance(evt, SystemEvent):
             return
-        row = self.tbl_events.rowCount()
-        if row >= 300:
+        self._event_cache.append(evt)
+        if len(self._event_cache) > 350:
+            self._event_cache = self._event_cache[-350:]
+        if self.tbl_events.rowCount() >= 350:
             self.tbl_events.removeRow(0)
-            row = self.tbl_events.rowCount()
-        self.tbl_events.insertRow(row)
+        self._insert_event_row(evt)
 
+    def _insert_event_row(self, evt: SystemEvent) -> None:
+        row = self.tbl_events.rowCount()
+        self.tbl_events.insertRow(row)
         sev = evt.severity.value
-        color_map = {
-            "INFO": "#cbd5e1",
-            "WARNING": "#fbbf24",
-            "SAFETY": "#38bdf8",
-            "FAULT": "#f87171",
-            "CRITICAL": "#ef4444",
-        }
-        fg = QColor(color_map.get(sev, "#cbd5e1"))
+        tone_kind = {"INFO": "idle", "WARNING": "warn", "SAFETY": "info", "FAULT": "err", "CRITICAL": "err"}.get(sev, "idle")
         vals = (evt.timestamp_utc, sev, evt.category, evt.source, evt.message)
         for col, text in enumerate(vals):
-            item = QTableWidgetItem(str(text))
-            item.setForeground(fg)
-            self.tbl_events.setItem(row, col, item)
-        self.tbl_events.scrollToBottom()
+            it = make_text_item(str(text))
+            if col in (1, 2):
+                apply_table_item_tone(it, tone_kind)
+            self.tbl_events.setItem(row, col, it)
+        self.tbl_events.setRowHidden(row, not self._event_matches_filter(evt))
+        if not self.tbl_events.isRowHidden(row):
+            self.tbl_events.scrollToBottom()
+
+    def _event_matches_filter(self, evt: SystemEvent) -> bool:
+        sev_f = self.cmb_ev_sev.currentText()
+        if sev_f != "All" and evt.severity.value != sev_f:
+            return False
+        q = self.ed_ev_search.text().strip().lower()
+        if q:
+            hay = f"{evt.category} {evt.source} {evt.message}".lower()
+            return q in hay
+        return True
+
+    def _apply_event_filter(self) -> None:
+        for r in range(self.tbl_events.rowCount()):
+            sev = self.tbl_events.item(r, 1).text() if self.tbl_events.item(r, 1) else ""
+            cat = self.tbl_events.item(r, 2).text() if self.tbl_events.item(r, 2) else ""
+            src = self.tbl_events.item(r, 3).text() if self.tbl_events.item(r, 3) else ""
+            msg = self.tbl_events.item(r, 4).text() if self.tbl_events.item(r, 4) else ""
+
+            sev_f = self.cmb_ev_sev.currentText()
+            q = self.ed_ev_search.text().strip().lower()
+            visible = (sev_f == "All" or sev == sev_f) and (not q or q in f"{cat} {src} {msg}".lower())
+            self.tbl_events.setRowHidden(r, not visible)

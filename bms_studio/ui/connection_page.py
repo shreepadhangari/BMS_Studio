@@ -1,113 +1,43 @@
-"""Step 0 — Device Connection, Interface Discovery, and Troubleshooting Dashboard."""
+"""Step 0 — Instrument Connections, Interface Discovery, and Structured Troubleshooting."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
-    QFormLayout,
-    QFrame,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
-    QPushButton,
     QSpinBox,
+    QSplitter,
+    QTableWidget,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from bms_studio.core.application_manager import ApplicationManager
-from bms_studio.hal.base_device import ConnectionState, ConnectionStatus, DeviceDiagnosticsReport
+from bms_studio.hal.base_device import DeviceDiagnosticsReport
+from bms_studio.ui.components import (
+    AlertBanner,
+    CollapsibleSection,
+    InstrumentPanel,
+    PageHeader,
+    configure_table,
+    make_button,
+    make_text_item,
+)
 from bms_studio.ui.qt_bridge import AsyncTaskDispatcher
-from bms_studio.ui.theme import status_pill_style
-
-
-class _DeviceCard(QFrame):
-    """Individual connection and diagnostics card for one instrument."""
-
-    def __init__(self, title: str, subtitle: str, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("Card")
-        self._layout = QVBoxLayout(self)
-        self._layout.setContentsMargins(12, 12, 12, 12)
-        self._layout.setSpacing(8)
-
-        hdr = QHBoxLayout()
-        title_box = QVBoxLayout()
-        lbl_t = QLabel(title)
-        lbl_t.setStyleSheet("font-size: 15px; font-weight: 700; color: #f8fafc;")
-        lbl_sub = QLabel(subtitle)
-        lbl_sub.setStyleSheet("font-size: 11px; color: #94a3b8;")
-        title_box.addWidget(lbl_t)
-        title_box.addWidget(lbl_sub)
-        hdr.addLayout(title_box)
-        hdr.addStretch(1)
-
-        self.state_pill = QLabel("Disconnected")
-        self.state_pill.setStyleSheet(status_pill_style("idle"))
-        hdr.addWidget(self.state_pill)
-        self._layout.addLayout(hdr)
-
-        self.config_form = QFormLayout()
-        self.config_form.setSpacing(6)
-        self._layout.addLayout(self.config_form)
-
-        self.lbl_iface = QLabel("Interface: —")
-        self.lbl_iface.setWordWrap(True)
-        self.lbl_ident = QLabel("Identification: —")
-        self.lbl_ident.setWordWrap(True)
-        self.lbl_health = QLabel("Health: Not connected")
-        self.lbl_health.setWordWrap(True)
-        self.lbl_last_ok = QLabel("Last Communication: —")
-        self.lbl_last_ok.setStyleSheet("font-size: 11px; color: #94a3b8;")
-
-        for lbl in (self.lbl_iface, self.lbl_ident, self.lbl_health, self.lbl_last_ok):
-            self._layout.addWidget(lbl)
-
-        self._layout.addStretch(1)
-
-        btn_row = QHBoxLayout()
-        self.btn_connect = QPushButton("Connect")
-        self.btn_connect.setObjectName("PrimaryButton")
-        self.btn_disconnect = QPushButton("Disconnect")
-        self.btn_disconnect.setEnabled(False)
-        self.btn_diagnose = QPushButton("Diagnose")
-        btn_row.addWidget(self.btn_connect)
-        btn_row.addWidget(self.btn_disconnect)
-        btn_row.addWidget(self.btn_diagnose)
-        self._layout.addLayout(btn_row)
-
-    def apply_status(self, st: ConnectionStatus) -> None:
-        self.state_pill.setText(st.state.value)
-        if st.state == ConnectionState.CONNECTED:
-            self.state_pill.setStyleSheet(status_pill_style("ok"))
-        elif st.state in (ConnectionState.CONNECTING, ConnectionState.COMM_WARNING):
-            self.state_pill.setStyleSheet(status_pill_style("warn"))
-        elif st.state == ConnectionState.COMM_ERROR:
-            self.state_pill.setStyleSheet(status_pill_style("err"))
-        else:
-            self.state_pill.setStyleSheet(status_pill_style("idle"))
-
-        sim_note = " [SIM]" if st.simulated else ""
-        self.lbl_iface.setText(f"Interface: {st.interface or 'Auto'}{sim_note}")
-        self.lbl_ident.setText(
-            f"ID: {st.identity.display_text()}" if st.identity else "ID: —"
-        )
-        self.lbl_health.setText(f"Health: {st.health_summary}")
-        self.lbl_last_ok.setText(f"Last OK: {st.last_success_utc or '—'}")
-        connected = st.state in (ConnectionState.CONNECTED, ConnectionState.COMM_WARNING)
-        self.btn_connect.setEnabled(not connected)
-        self.btn_disconnect.setEnabled(connected)
+from bms_studio.ui.themes import apply_table_item_tone
 
 
 class ConnectionPage(QWidget):
-    """Step 0 dashboard: hardware/simulation connections, interface discovery, and diagnostics."""
+    """Step 0 workspace for discovering, connecting, and troubleshooting all three devices."""
 
     step0_readiness_changed = Signal(bool)
 
@@ -117,51 +47,51 @@ class ConnectionPage(QWidget):
         self._dispatcher = AsyncTaskDispatcher(self)
         self._dispatcher.completed.connect(self._on_task_completed)
         self._dispatcher.failed.connect(self._on_task_failed)
-        self._last_commands: list[str] = []
+        self._last_commands: List[str] = []
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(12)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(10)
 
         # Header + toolbar
-        top = QHBoxLayout()
-        title = QLabel("STEP 0 — Instrument Connections & Diagnostics")
-        title.setObjectName("PageTitle")
-        top.addWidget(title)
-        top.addStretch(1)
-
-        self.chk_sim = QCheckBox("Simulation Mode (Coupled Mock Hardware)")
+        header = PageHeader(
+            "Instrument Connections",
+            "Verify serial, HID, and I2C communication links before configuring protection limits.",
+        )
+        self.chk_sim = QCheckBox("Simulation Mode")
+        self.chk_sim.setToolTip("Use coupled ECM battery and virtual instruments instead of physical USB/I2C hardware")
         self.chk_sim.setChecked(self.app_mgr.devices.simulation_mode)
         self.chk_sim.toggled.connect(self._on_sim_toggled)
-        top.addWidget(self.chk_sim)
+        header.add_action(self.chk_sim)
 
-        self.btn_refresh = QPushButton("Discover Interfaces")
+        self.btn_refresh = make_button("Discover", icon_name="refresh", tooltip="Scan serial ports and I2C buses")
         self.btn_refresh.clicked.connect(self.refresh_interfaces)
-        top.addWidget(self.btn_refresh)
+        header.add_action(self.btn_refresh)
 
-        self.btn_connect_all = QPushButton("Connect All")
-        self.btn_connect_all.setObjectName("SuccessButton")
-        self.btn_connect_all.clicked.connect(self.connect_all)
-        top.addWidget(self.btn_connect_all)
-
-        self.btn_disconnect_all = QPushButton("Disconnect All")
-        self.btn_disconnect_all.clicked.connect(self.disconnect_all)
-        top.addWidget(self.btn_disconnect_all)
-        root.addLayout(top)
-
-        # Readiness / Simulation banner
-        self.banner = QLabel("Connect all three instruments (or enable Simulation Mode) to proceed to Step 1.")
-        self.banner.setStyleSheet(
-            "background-color: #16202e; border: 1px solid #334155; border-radius: 6px; padding: 8px 12px; font-weight: 600;"
+        self.btn_connect_all = make_button(
+            "Connect All",
+            variant="primary",
+            icon_name="connections",
+            tooltip="Connect Charger, Electronic Load, and BQ76952 safely with outputs disabled",
         )
-        root.addWidget(self.banner)
+        self.btn_connect_all.clicked.connect(self.connect_all)
+        header.add_action(self.btn_connect_all)
 
-        # Three Device Cards
+        self.btn_disconnect_all = make_button("Disconnect All")
+        self.btn_disconnect_all.clicked.connect(self.disconnect_all)
+        header.add_action(self.btn_disconnect_all)
+        root.addWidget(header)
+
+        # Compact status banner
+        self.status_banner = AlertBanner()
+        root.addWidget(self.status_banner)
+
+        # Three aligned Instrument Panels
         cards_row = QHBoxLayout()
         cards_row.setSpacing(12)
 
-        # Charger card
-        self.charger_card = _DeviceCard("Programmable Charger", "OWON SPE6103 (USB Serial SCPI)")
+        # 1. Programmable Charger
+        self.charger_card = InstrumentPanel("Programmable Charger", "OWON SPE6103 (USB Serial SCPI)")
         self.cmb_charger_port = QComboBox()
         self.cmb_charger_port.setEditable(True)
         self.cmb_charger_port.addItem("Auto-detect (CH34x)")
@@ -173,10 +103,10 @@ class ConnectionPage(QWidget):
         self.charger_card.btn_connect.clicked.connect(self.connect_charger)
         self.charger_card.btn_disconnect.clicked.connect(lambda: self._disconnect_one("charger"))
         self.charger_card.btn_diagnose.clicked.connect(lambda: self.run_diagnostics("charger"))
-        cards_row.addWidget(self.charger_card)
+        cards_row.addWidget(self.charger_card, 1)
 
-        # Electronic load card
-        self.load_card = _DeviceCard("Electronic Load", "Atorch DL24P (USB HID 0x0483:0x5750)")
+        # 2. Electronic Load
+        self.load_card = InstrumentPanel("Electronic Load", "Atorch DL24P (USB HID 0x0483:0x5750)")
         self.cmb_load_backend = QComboBox()
         self.cmb_load_backend.addItems(["auto", "linux_hidraw", "windows_hid", "hidapi", "libusb"])
         self.spin_load_addr = QSpinBox()
@@ -187,75 +117,81 @@ class ConnectionPage(QWidget):
         self.load_card.btn_connect.clicked.connect(self.connect_load)
         self.load_card.btn_disconnect.clicked.connect(lambda: self._disconnect_one("load"))
         self.load_card.btn_diagnose.clicked.connect(lambda: self.run_diagnostics("load"))
-        cards_row.addWidget(self.load_card)
+        cards_row.addWidget(self.load_card, 1)
 
-        # BQ76952 card
-        self.bms_card = _DeviceCard("TI BQ76952 EVM", "Battery Monitor & Protector (Linux I²C)")
+        # 3. TI BQ76952 EVM
+        self.bms_card = InstrumentPanel("TI BQ76952 EVM", "Battery Monitor and Protector (I2C)")
         self.cmb_bms_bus = QComboBox()
         self.cmb_bms_bus.setEditable(True)
         self.cmb_bms_bus.addItems(["1", "0", "2", "10"])
         self.edit_bms_addr = QLineEdit("0x08")
         self.chk_bms_crc = QCheckBox("Wire CRC-8 (0x07)")
-        self.bms_card.config_form.addRow("I²C Bus (/dev/i2c-*):", self.cmb_bms_bus)
-        self.bms_card.config_form.addRow("7-bit I²C Addr:", self.edit_bms_addr)
+        self.bms_card.config_form.addRow("I2C Bus (/dev/i2c-*):", self.cmb_bms_bus)
+        self.bms_card.config_form.addRow("7-bit Address:", self.edit_bms_addr)
         self.bms_card.config_form.addRow("Framing:", self.chk_bms_crc)
         self.bms_card.btn_connect.clicked.connect(self.connect_bms)
         self.bms_card.btn_disconnect.clicked.connect(lambda: self._disconnect_one("bms"))
         self.bms_card.btn_diagnose.clicked.connect(lambda: self.run_diagnostics("bms"))
-        cards_row.addWidget(self.bms_card)
+        cards_row.addWidget(self.bms_card, 1)
 
         root.addLayout(cards_row)
 
-        # Expandable Diagnostics & Raw Communication Drawer
-        diag_box = QGroupBox("Troubleshooting & Raw Communication Diagnostics")
-        diag_layout = QVBoxLayout(diag_box)
-
-        diag_bar = QHBoxLayout()
-        self.chk_expand_diag = QCheckBox("Show Diagnostics Details & Raw Comms Log")
-        self.chk_expand_diag.setChecked(True)
-        self.chk_expand_diag.toggled.connect(self._toggle_diag_panel)
-        diag_bar.addWidget(self.chk_expand_diag)
-        diag_bar.addStretch(1)
-
+        # Collapsible Diagnostics & Communication Log Drawer
+        self.diag_drawer = CollapsibleSection(
+            "Troubleshooting Diagnostics and Communication Trace",
+            expanded=False,
+        )
         self.cmb_log_filter = QComboBox()
         self.cmb_log_filter.addItems(["All Devices", "charger", "load", "bms"])
         self.cmb_log_filter.currentTextChanged.connect(lambda _: self.refresh_comm_logs())
-        diag_bar.addWidget(QLabel("Trace Filter:"))
-        diag_bar.addWidget(self.cmb_log_filter)
-
-        self.btn_refresh_logs = QPushButton("Refresh Trace")
+        self.btn_refresh_logs = make_button("Refresh Trace", icon_name="refresh")
         self.btn_refresh_logs.clicked.connect(self.refresh_comm_logs)
-        diag_bar.addWidget(self.btn_refresh_logs)
-
-        self.btn_copy_cmds = QPushButton("Copy Linux Diagnostic Commands")
+        self.btn_copy_cmds = make_button("Copy CLI Commands")
+        self.btn_copy_cmds.setEnabled(False)
         self.btn_copy_cmds.clicked.connect(self._copy_commands)
-        diag_bar.addWidget(self.btn_copy_cmds)
-        diag_layout.addLayout(diag_bar)
 
-        self.diag_split = QWidget()
-        split_layout = QHBoxLayout(self.diag_split)
-        split_layout.setContentsMargins(0, 4, 0, 0)
+        self.diag_drawer.header_right.addWidget(QLabel("Trace Filter:"))
+        self.diag_drawer.header_right.addWidget(self.cmb_log_filter)
+        self.diag_drawer.header_right.addWidget(self.btn_refresh_logs)
+        self.diag_drawer.header_right.addWidget(self.btn_copy_cmds)
+
+        diag_tabs = QTabWidget()
+
+        # Tab A: Structured troubleshooting checks + expandable raw detail
+        tab_struct = QWidget()
+        ts_lay = QVBoxLayout(tab_struct)
+        ts_lay.setContentsMargins(6, 6, 6, 6)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.tbl_diag = QTableWidget(0, 5)
+        self.tbl_diag.setHorizontalHeaderLabels(["Device", "Check", "Severity", "Finding", "Suggested Action"])
+        configure_table(self.tbl_diag, sortable=True)
+        splitter.addWidget(self.tbl_diag)
 
         self.txt_diag = QPlainTextEdit()
         self.txt_diag.setReadOnly(True)
-        self.txt_diag.setMaximumHeight(200)
-        self.txt_diag.setPlaceholderText("Click 'Diagnose' on any instrument card to inspect hardware, permissions, and commands.")
+        self.txt_diag.setPlaceholderText("Technical diagnostics summary and Linux recovery commands appear here.")
+        splitter.addWidget(self.txt_diag)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        ts_lay.addWidget(splitter)
+        diag_tabs.addTab(tab_struct, "Structured Diagnostics")
 
+        # Tab B: Raw TX/RX communication log
+        tab_raw = QWidget()
+        tr_lay = QVBoxLayout(tab_raw)
+        tr_lay.setContentsMargins(6, 6, 6, 6)
         self.txt_comm_log = QPlainTextEdit()
         self.txt_comm_log.setReadOnly(True)
-        self.txt_comm_log.setMaximumHeight(200)
-        self.txt_comm_log.setPlaceholderText("Raw device communication logs (TX/RX/Errors) appear here.")
+        self.txt_comm_log.setPlaceholderText("Raw TX / RX / Error communication frames appear here.")
+        tr_lay.addWidget(self.txt_comm_log)
+        diag_tabs.addTab(tab_raw, "Raw Communication Trace")
 
-        split_layout.addWidget(self.txt_diag, 1)
-        split_layout.addWidget(self.txt_comm_log, 1)
-        diag_layout.addWidget(self.diag_split)
-        root.addWidget(diag_box)
+        self.diag_drawer.content_layout.addWidget(diag_tabs)
+        self.diag_drawer.setMaximumHeight(310)
+        root.addWidget(self.diag_drawer, 1)
 
         self.refresh_interfaces()
         self.refresh_cards()
-
-    def _toggle_diag_panel(self, visible: bool) -> None:
-        self.diag_split.setVisible(visible)
 
     def _on_sim_toggled(self, checked: bool) -> None:
         self.app_mgr.set_simulation_mode(checked)
@@ -310,17 +246,17 @@ class ConnectionPage(QWidget):
 
     def connect_charger(self) -> None:
         kw = self._charger_kwargs()
-        self.charger_card.btn_connect.setEnabled(False)
+        self.charger_card.set_busy(True)
         self._dispatcher.run("connect_charger", lambda: self.app_mgr.devices.connect_charger(**kw))
 
     def connect_load(self) -> None:
         kw = self._load_kwargs()
-        self.load_card.btn_connect.setEnabled(False)
+        self.load_card.set_busy(True)
         self._dispatcher.run("connect_load", lambda: self.app_mgr.devices.connect_load(**kw))
 
     def connect_bms(self) -> None:
         kw = self._bms_kwargs()
-        self.bms_card.btn_connect.setEnabled(False)
+        self.bms_card.set_busy(True)
         self._dispatcher.run("connect_bms", lambda: self.app_mgr.devices.connect_bms(**kw))
 
     def connect_all(self) -> None:
@@ -328,6 +264,8 @@ class ConnectionPage(QWidget):
         l_kw = self._load_kwargs()
         b_kw = self._bms_kwargs()
         self.btn_connect_all.setEnabled(False)
+        for card in (self.charger_card, self.load_card, self.bms_card):
+            card.set_busy(True)
         self._dispatcher.run(
             "connect_all",
             lambda: self.app_mgr.devices.connect_all(
@@ -346,6 +284,7 @@ class ConnectionPage(QWidget):
 
     def run_diagnostics(self, which: str) -> None:
         adapter = getattr(self.app_mgr.devices, which)
+        self.diag_drawer.set_expanded(True)
         self._dispatcher.run(f"diag_{which}", adapter.run_diagnostics)
 
     def _on_task_completed(self, task_id: str, result: Any) -> None:
@@ -356,7 +295,12 @@ class ConnectionPage(QWidget):
 
         if task_id == "connect_all" and hasattr(result, "errors") and result.errors:
             err_lines = "\n".join(f"- {k}: {v}" for k, v in result.errors.items())
-            self.txt_diag.setPlainText(f"Connect All completed with device errors:\n{err_lines}")
+            self.txt_diag.setPlainText(f"Connect All reported device errors:\n{err_lines}")
+            self.status_banner.update_conditions(
+                [f"Connection failed ({k}): {v}" for k, v in result.errors.items()],
+                critical=True,
+            )
+            self.diag_drawer.set_expanded(True)
         elif task_id.startswith("diag_") and isinstance(result, DeviceDiagnosticsReport):
             self._display_diagnostics(result)
 
@@ -365,23 +309,43 @@ class ConnectionPage(QWidget):
         self.app_mgr.test_engine.sync_connection_state()
         self.refresh_cards()
         self.refresh_comm_logs()
-        self.txt_diag.setPlainText(f"[{task_id}] Error:\n{err}\n\nClick 'Diagnose' on the instrument card for troubleshooting steps.")
+        self.txt_diag.setPlainText(
+            f"[{task_id}] Error:\n{err}\n\nRun Diagnose on the affected instrument card for causes and fixes."
+        )
+        self.status_banner.update_conditions([f"{task_id}: {err}"], critical=True)
+        self.diag_drawer.set_expanded(True)
 
     def _display_diagnostics(self, rep: DeviceDiagnosticsReport) -> None:
+        self.tbl_diag.setSortingEnabled(False)
+        self.tbl_diag.setRowCount(len(rep.checks))
         lines = [
-            f"=== {rep.device_name} Diagnostics ({rep.timestamp_utc}) ===",
+            f"Device: {rep.device_name} ({rep.timestamp_utc})",
             f"Summary: {rep.summary}",
             "",
         ]
-        for chk in rep.checks:
-            lines.append(f"[{chk.severity}] {chk.name}: {chk.detail}")
+        for r_idx, chk in enumerate(rep.checks):
+            sev = chk.severity
+            tone_kind = "ok" if sev in ("OK", "INFO") and chk.passed else ("warn" if sev == "WARNING" else "err")
+            self.tbl_diag.setItem(r_idx, 0, make_text_item(rep.device_name))
+            self.tbl_diag.setItem(r_idx, 1, make_text_item(chk.name))
+            it_sev = make_text_item(sev)
+            apply_table_item_tone(it_sev, tone_kind)
+            self.tbl_diag.setItem(r_idx, 2, it_sev)
+            self.tbl_diag.setItem(r_idx, 3, make_text_item(chk.detail))
+            self.tbl_diag.setItem(r_idx, 4, make_text_item(chk.remediation or "No action needed"))
+
+            lines.append(f"[{sev}] {chk.name}: {chk.detail}")
             if chk.remediation:
-                lines.append(f"    -> Fix: {chk.remediation}")
+                lines.append(f"  Suggested action: {chk.remediation}")
+
+        self.tbl_diag.setSortingEnabled(True)
         if rep.suggested_commands:
             lines.append("\nLinux Diagnostic Commands:")
             lines.extend(f"  $ {cmd}" for cmd in rep.suggested_commands)
             self._last_commands = list(rep.suggested_commands)
+            self.btn_copy_cmds.setEnabled(True)
         self.txt_diag.setPlainText("\n".join(lines))
+        self.diag_drawer.set_expanded(True)
 
     def _copy_commands(self) -> None:
         if not self._last_commands:
@@ -398,17 +362,11 @@ class ConnectionPage(QWidget):
 
         ready = self.app_mgr.devices.is_step0_ready()
         if ready:
-            mode_str = "SIMULATION" if self.app_mgr.devices.simulation_mode else "HARDWARE"
-            self.banner.setText(f"READY ({mode_str} MODE): All three instruments connected and verified. Proceed to Step 1.")
-            self.banner.setStyleSheet(
-                "background-color: #052e16; border: 1px solid #22c55e; color: #bbf7d0; border-radius: 6px; padding: 8px 12px; font-weight: 700;"
-            )
+            self.status_banner.update_conditions([], critical=False)
         else:
-            sim_prefix = "[SIMULATION MODE] " if self.app_mgr.devices.simulation_mode else ""
-            self.banner.setText(f"{sim_prefix}Connect Charger, Electronic Load, and BQ76952 EVM to satisfy Step 0 readiness.")
-            self.banner.setStyleSheet(
-                "background-color: #1e293b; border: 1px solid #475569; color: #e2e8f0; border-radius: 6px; padding: 8px 12px; font-weight: 600;"
-            )
+            missing = [name for name, st in statuses.items() if st.state.value not in ("Connected", "Communication Warning")]
+            if missing and not self.app_mgr.devices.simulation_mode:
+                self.status_banner.update_conditions([], critical=False)
         self.step0_readiness_changed.emit(ready)
 
     def refresh_comm_logs(self) -> None:

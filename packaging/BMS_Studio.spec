@@ -12,6 +12,8 @@ datas = [
     (str(app_root / "config"), "config"),
     (str(app_root / "docs"), "docs"),
     (str(app_root / "packaging" / "bms_studio.svg"), "packaging"),
+    (str(app_root / "bms_studio" / "ui" / "themes" / "*.qss"), "bms_studio/ui/themes"),
+    (str(app_root / "bms_studio" / "ui" / "resources" / "icons" / "*.svg"), "bms_studio/ui/resources/icons"),
     # Preserve original backends inside bundled backends/ root (matching backend_loader.py)
     (str(ws_root / "Charge REA" / "python_controller"), "backends/charge_rea/python_controller"),
     (str(ws_root / "Load REA" / "atorch" / "python_controller"), "backends/load_rea/python_controller"),
@@ -21,6 +23,7 @@ datas = [
 
 hiddenimports = (
     [
+        "PySide6.QtSvg",
         "serial",
         "serial.tools",
         "serial.tools.list_ports",

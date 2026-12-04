@@ -46,13 +46,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     from bms_studio.core.application_manager import ApplicationManager
     from bms_studio.ui.main_window import MainWindow
-    from bms_studio.ui.theme import INDUSTRIAL_DARK_QSS
 
     app = QApplication([sys.argv[0], *qt_args])
     app.setApplicationName("BMS Studio")
     app.setOrganizationName("BMS Studio")
-    app.setStyle("Fusion")
-    app.setStyleSheet(INDUSTRIAL_DARK_QSS)
 
     icon_path = _resolve_icon_path()
     if icon_path is not None:

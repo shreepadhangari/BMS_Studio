@@ -1,34 +1,28 @@
-"""Step 2 — Test Profile Setup, Operation Mode Selection & 12-Point Pre-Test Checklist."""
+"""Step 2 — Task-Focused Test Profile Setup, Summary Panel, and 12-Point Readiness Gate."""
 
 from __future__ import annotations
 
 import json
 from dataclasses import replace
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
-    QPushButton,
     QScrollArea,
-    QSpinBox,
     QSplitter,
     QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -36,7 +30,16 @@ from PySide6.QtWidgets import (
 from bms_studio.core.application_manager import ApplicationManager
 from bms_studio.core.profile_manager import TestProfile
 from bms_studio.core.test_engine import PreTestChecklistResult
-from bms_studio.ui.theme import status_pill_style
+from bms_studio.ui.components import (
+    PageHeader,
+    StatusBadge,
+    configure_table,
+    make_button,
+    make_double_spin,
+    make_int_spin,
+    make_text_item,
+)
+from bms_studio.ui.themes import apply_table_item_tone, apply_tone
 
 _OPERATION_MODES: List[tuple[str, str]] = [
     ("CC_CHARGE", "CC Charge (Charger CC)"),
@@ -66,211 +69,231 @@ _DEFAULT_CONTROLLER_FOR_MODE: Dict[str, str] = {
 
 
 class TestSetupPage(QWidget):
-    """Step 2 page for configuring test execution profiles and verifying pre-test readiness."""
+    """Step 2 page adapting shown parameters to the selected battery experiment mode."""
 
     checklist_ready_changed = Signal(bool)
     proceed_to_execution_requested = Signal()
 
-    def __init__(self, app_mgr: ApplicationManager, parent: QWidget | None = None) -> None:
+    def __init__(self, app_mgr: ApplicationManager, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.app_mgr = app_mgr
         self._loading_ui = False
         self._estimator_checks: Dict[str, QCheckBox] = {}
-        self._last_checklist: PreTestChecklistResult | None = None
+        self._last_checklist: Optional[PreTestChecklistResult] = None
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
+        root.setContentsMargins(16, 12, 16, 12)
         root.setSpacing(10)
 
-        # Header & Profile toolbar
-        hdr = QHBoxLayout()
-        title = QLabel("STEP 2 — Test Profile Setup & Pre-Test Readiness Gate")
-        title.setObjectName("PageTitle")
-        hdr.addWidget(title)
-        hdr.addStretch(1)
-
-        hdr.addWidget(QLabel("Test Profile:"))
+        # Header & Profile bar
+        header = PageHeader(
+            "Test Configuration",
+            "Select operating mode, active setpoints, logging interval, and verify pre-test safety checks.",
+        )
+        header.actions_layout.addWidget(QLabel("Test Profile:"))
         self.cmb_test_profile = QComboBox()
         self.cmb_test_profile.addItems(self.app_mgr.profiles.list_test_profiles())
         self.cmb_test_profile.setCurrentText(self.app_mgr.active_test.name)
         self.cmb_test_profile.currentTextChanged.connect(self._on_profile_selected)
-        hdr.addWidget(self.cmb_test_profile)
+        header.add_action(self.cmb_test_profile)
 
-        self.btn_save_profile = QPushButton("Save Test Profile")
+        self.btn_save_profile = make_button("Save Profile", icon_name="save")
         self.btn_save_profile.clicked.connect(self._save_test_profile)
-        hdr.addWidget(self.btn_save_profile)
+        header.add_action(self.btn_save_profile)
 
-        self.btn_apply_profile = QPushButton("Apply Test Setup")
-        self.btn_apply_profile.setObjectName("PrimaryButton")
+        self.btn_apply_profile = make_button("Apply Setup", variant="primary", icon_name="check")
         self.btn_apply_profile.clicked.connect(self.apply_profile_to_engine)
-        hdr.addWidget(self.btn_apply_profile)
-        root.addLayout(hdr)
+        header.add_action(self.btn_apply_profile)
+        root.addWidget(header)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         root.addWidget(splitter, 1)
 
-        # Left column: Scrollable parameter editor
+        # Left column: Mode-adaptive Configuration Editor
         left_scroll = QScrollArea()
+        left_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         left_scroll.setWidgetResizable(True)
         left_container = QWidget()
         left_layout = QVBoxLayout(left_container)
-        left_layout.setContentsMargins(4, 4, 8, 4)
+        left_layout.setContentsMargins(2, 2, 8, 2)
         left_layout.setSpacing(10)
 
         # 1. Mode & Controller Group
-        grp_mode = QGroupBox("Test Operation Mode & Control Policy")
+        grp_mode = QGroupBox("1. Operating Mode and Controller")
         f_mode = QFormLayout(grp_mode)
-
         self.cmb_op_mode = QComboBox()
+        self.cmb_op_mode.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_op_mode.setMinimumContentsLength(22)
         for code, label in _OPERATION_MODES:
             self.cmb_op_mode.addItem(label, code)
         self.cmb_op_mode.currentIndexChanged.connect(self._on_mode_changed)
         f_mode.addRow("Operation Mode:", self.cmb_op_mode)
 
-        self.lbl_cap_note = QLabel(
-            "Capability note: Electronic Load DL24P supports CC, CV, and CP execution modes "
-            "(CR supported manually in HAL; Dynamic/Pulse modes are NOT hardware-supported)."
+        lbl_cap = QLabel(
+            "DL24P supports CC, CV, and CP discharge (dynamic/pulse waveforms unsupported)."
         )
-        self.lbl_cap_note.setWordWrap(True)
-        self.lbl_cap_note.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        f_mode.addRow("", self.lbl_cap_note)
+        lbl_cap.setWordWrap(True)
+        lbl_cap.setObjectName("Caption")
+        f_mode.addRow("", lbl_cap)
 
         self.cmb_controller = QComboBox()
+        self.cmb_controller.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_controller.setMinimumContentsLength(18)
         self.refresh_controller_choices()
         self.cmb_controller.currentIndexChanged.connect(self._on_any_param_edited)
-        f_mode.addRow("Controller:", self.cmb_controller)
+        f_mode.addRow("Control Policy:", self.cmb_controller)
 
-        self.chk_shadow_mode = QCheckBox(
-            "Shadow / Dry-Run AI Comparison Mode (observes controller proposals without energizing)"
-        )
+        self.chk_shadow_mode = QCheckBox("Shadow Dry-Run Mode (log commands only)")
+        self.chk_shadow_mode.setToolTip("Compute and record controller/SafetyShield outputs without energizing hardware")
         self.chk_shadow_mode.toggled.connect(self._on_any_param_edited)
         f_mode.addRow("", self.chk_shadow_mode)
-
         left_layout.addWidget(grp_mode)
 
-        # 2. Electrical & Termination Parameters
-        grp_params = QGroupBox("Electrical Setpoints, Cutoffs & Timing")
-        g_params = QGridLayout(grp_params)
+        # 2. Mode-Filtered Electrical Setpoints & Termination Conditions
+        grp_elec = QGroupBox("2. Electrical Setpoints and Termination Criteria")
+        self.f_elec = QFormLayout(grp_elec)
 
-        def make_spin(mn: float, mx: float, step: float, dec: int, suffix: str) -> QDoubleSpinBox:
-            sb = QDoubleSpinBox()
-            sb.setRange(mn, mx)
-            sb.setSingleStep(step)
-            sb.setDecimals(dec)
-            sb.setSuffix(suffix)
-            sb.valueChanged.connect(self._on_any_param_edited)
-            return sb
+        self.sp_target_v = make_double_spin(0.5, 65.0, decimals=3, step=0.1, suffix=" V")
+        self.sp_target_i = make_double_spin(0.05, 25.0, decimals=3, step=0.1, suffix=" A")
+        self.sp_target_p = make_double_spin(0.0, 200.0, decimals=1, step=1.0, suffix=" W")
+        self.sp_term_i = make_double_spin(0.01, 10.0, decimals=3, step=0.05, suffix=" A")
+        self.sp_cutoff_v = make_double_spin(1.0, 65.0, decimals=3, step=0.1, suffix=" V")
+        self.sp_min_cell_v = make_double_spin(1.5, 4.5, decimals=3, step=0.02, suffix=" V")
+        self.sp_max_cell_v = make_double_spin(2.5, 4.5, decimals=3, step=0.02, suffix=" V")
+        self.sp_rest_dur_s = make_double_spin(0.0, 36000.0, decimals=0, step=10.0, suffix=" s")
+        self.sp_max_dur_s = make_double_spin(10.0, 86400.0, decimals=0, step=60.0, suffix=" s")
+        self.sp_cycles = make_int_spin(1, 500, value=1)
 
-        self.sp_target_v = make_spin(0.5, 65.0, 0.1, 3, " V")
-        self.sp_target_i = make_spin(0.05, 25.0, 0.1, 3, " A")
-        self.sp_target_p = make_spin(0.0, 200.0, 1.0, 1, " W")
-        self.sp_term_i = make_spin(0.01, 10.0, 0.05, 3, " A")
-        self.sp_cutoff_v = make_spin(1.0, 65.0, 0.1, 3, " V")
-        self.sp_min_cell_v = make_spin(1.5, 4.5, 0.02, 3, " V")
-        self.sp_max_cell_v = make_spin(2.5, 4.5, 0.02, 3, " V")
-        self.sp_max_dur_s = make_spin(10.0, 86400.0, 60.0, 0, " s")
-        self.sp_rest_dur_s = make_spin(0.0, 36000.0, 10.0, 0, " s")
-        self.sp_sampling_s = make_spin(0.2, 10.0, 0.1, 2, " s")
+        for sp in (
+            self.sp_target_v,
+            self.sp_target_i,
+            self.sp_target_p,
+            self.sp_term_i,
+            self.sp_cutoff_v,
+            self.sp_min_cell_v,
+            self.sp_max_cell_v,
+            self.sp_rest_dur_s,
+            self.sp_max_dur_s,
+            self.sp_cycles,
+        ):
+            sp.valueChanged.connect(self._on_any_param_edited)
 
-        self.sp_cycles = QSpinBox()
-        self.sp_cycles.setRange(1, 500)
-        self.sp_cycles.valueChanged.connect(self._on_any_param_edited)
+        self.f_elec.addRow("Target Charge / CV Voltage:", self.sp_target_v)
+        self.f_elec.addRow("Target Charge / Load Current:", self.sp_target_i)
+        self.f_elec.addRow("Target Constant Power (CP):", self.sp_target_p)
+        self.f_elec.addRow("CV Taper Termination Current:", self.sp_term_i)
+        self.f_elec.addRow("Max Cell Cutoff Voltage:", self.sp_max_cell_v)
+        self.f_elec.addRow("Pack Discharge Cutoff Voltage:", self.sp_cutoff_v)
+        self.f_elec.addRow("Min Cell Discharge Cutoff:", self.sp_min_cell_v)
+        self.f_elec.addRow("Rest Phase Duration:", self.sp_rest_dur_s)
+        self.f_elec.addRow("Maximum Phase Duration:", self.sp_max_dur_s)
+        self.f_elec.addRow("Cycle Count:", self.sp_cycles)
 
-        fields = [
-            ("Target Charge / CV Voltage:", self.sp_target_v, "Target / Initial Current:", self.sp_target_i),
-            ("Target Constant Power (CP):", self.sp_target_p, "CV Taper Termination Current:", self.sp_term_i),
-            ("Pack Cutoff Voltage:", self.sp_cutoff_v, "Min Cell Cutoff Voltage:", self.sp_min_cell_v),
-            ("Max Cell Cutoff Voltage:", self.sp_max_cell_v, "Rest Phase Duration:", self.sp_rest_dur_s),
-            ("Max Phase Duration:", self.sp_max_dur_s, "Cycle Count (Cycle Mode):", self.sp_cycles),
-        ]
-        for row_idx, (l1, w1, l2, w2) in enumerate(fields):
-            g_params.addWidget(QLabel(l1), row_idx, 0)
-            g_params.addWidget(w1, row_idx, 1)
-            g_params.addWidget(QLabel(l2), row_idx, 2)
-            g_params.addWidget(w2, row_idx, 3)
-
-        g_params.addWidget(QLabel("Telemetry Sampling Interval:"), 5, 0)
-        g_params.addWidget(self.sp_sampling_s, 5, 1)
-
-        out_row = QHBoxLayout()
-        self.ed_output_dir = QLineEdit()
-        self.ed_output_dir.setPlaceholderText("Default XDG tests directory")
-        self.ed_output_dir.textChanged.connect(self._on_any_param_edited)
-        btn_browse = QPushButton("Browse...")
-        btn_browse.clicked.connect(self._browse_output_dir)
-        out_row.addWidget(self.ed_output_dir, 1)
-        out_row.addWidget(btn_browse)
-        g_params.addWidget(QLabel("Data Output Directory:"), 6, 0)
-        g_params.addLayout(out_row, 6, 1, 1, 3)
-
-        left_layout.addWidget(grp_params)
-
-        # 3. Multi-Stage Charging Steps
-        self.grp_multistage = QGroupBox("Multi-Stage Charge Stages (used in MULTI_STAGE_CHARGE)")
-        ms_lay = QVBoxLayout(self.grp_multistage)
         self.ed_multistage_json = QLineEdit()
         self.ed_multistage_json.setPlaceholderText(
             '[{"current_a": 2.5, "until_voltage_v": 16.0}, {"current_a": 1.2, "until_voltage_v": 16.8}]'
         )
         self.ed_multistage_json.textChanged.connect(self._on_any_param_edited)
-        ms_lay.addWidget(self.ed_multistage_json)
-        left_layout.addWidget(self.grp_multistage)
+        self.f_elec.addRow("Multi-Stage Steps (JSON):", self.ed_multistage_json)
+        left_layout.addWidget(grp_elec)
 
-        # 4. State Estimators Selection
-        grp_est = QGroupBox("Active SOC / SOH Estimators (Isolated Multi-Estimator Evaluation)")
-        self.est_grid = QGridLayout(grp_est)
+        # 3. Sampling, Storage & Estimators
+        grp_acq = QGroupBox("3. Acquisition, Logging, and State Estimators")
+        f_acq = QFormLayout(grp_acq)
+        self.sp_sampling_s = make_double_spin(0.2, 10.0, decimals=2, step=0.1, suffix=" s")
+        self.sp_sampling_s.valueChanged.connect(self._on_any_param_edited)
+        f_acq.addRow("Sampling Interval:", self.sp_sampling_s)
+
+        out_row = QHBoxLayout()
+        self.ed_output_dir = QLineEdit()
+        self.ed_output_dir.setPlaceholderText("Default XDG tests directory")
+        self.ed_output_dir.textChanged.connect(self._on_any_param_edited)
+        btn_browse = make_button("Browse...")
+        btn_browse.clicked.connect(self._browse_output_dir)
+        out_row.addWidget(self.ed_output_dir, 1)
+        out_row.addWidget(btn_browse)
+        f_acq.addRow("Log Output Directory:", out_row)
+
+        est_box = QWidget()
+        self.est_grid = QGridLayout(est_box)
+        self.est_grid.setContentsMargins(0, 2, 0, 2)
         self.refresh_estimator_choices()
-        left_layout.addWidget(grp_est)
+        f_acq.addRow("Active Estimators:", est_box)
+        left_layout.addWidget(grp_acq)
 
         left_layout.addStretch(1)
         left_scroll.setWidget(left_container)
         splitter.addWidget(left_scroll)
 
-        # Right column: Live 12-item Pre-Test Readiness Checklist
-        right_panel = QGroupBox("Pre-Test Readiness Gate (All 12 Checks Must Pass Before Start)")
+        # Right column: Concise Test Summary + 12-Point Readiness Checklist
+        right_panel = QWidget()
         right_lay = QVBoxLayout(right_panel)
+        right_lay.setContentsMargins(4, 2, 2, 2)
+        right_lay.setSpacing(10)
+
+        # Compact Summary Panel
+        grp_sum = QGroupBox("Configured Experiment Summary")
+        f_sum = QFormLayout(grp_sum)
+        f_sum.setVerticalSpacing(4)
+        self.lbl_sum_bat = QLabel("—")
+        self.lbl_sum_mode = QLabel("—")
+        self.lbl_sum_setpoint = QLabel("—")
+        self.lbl_sum_limits = QLabel("—")
+        self.lbl_sum_term = QLabel("—")
+        self.lbl_sum_logging = QLabel("—")
+        f_sum.addRow("Battery Profile:", self.lbl_sum_bat)
+        f_sum.addRow("Mode / Policy:", self.lbl_sum_mode)
+        f_sum.addRow("Target Setpoints:", self.lbl_sum_setpoint)
+        f_sum.addRow("Active Limits:", self.lbl_sum_limits)
+        f_sum.addRow("Termination:", self.lbl_sum_term)
+        f_sum.addRow("Sampling / Dir:", self.lbl_sum_logging)
+        right_lay.addWidget(grp_sum)
+
+        # 12-item Readiness Checklist
+        grp_gate = QGroupBox("Pre-Test Readiness Gate (12 Checks)")
+        gate_lay = QVBoxLayout(grp_gate)
 
         gate_hdr = QHBoxLayout()
-        self.lbl_gate_badge = QLabel("NOT CHECKED")
-        self.lbl_gate_badge.setStyleSheet(status_pill_style("idle"))
-        gate_hdr.addWidget(self.lbl_gate_badge)
+        self.gate_badge = StatusBadge("Checking...", "idle")
+        gate_hdr.addWidget(self.gate_badge)
         gate_hdr.addStretch(1)
 
-        self.btn_refresh_checks = QPushButton("Re-Evaluate Checklist")
+        self.btn_refresh_checks = make_button("Re-Evaluate", icon_name="refresh")
         self.btn_refresh_checks.clicked.connect(self.refresh_checklist)
         gate_hdr.addWidget(self.btn_refresh_checks)
-        right_lay.addLayout(gate_hdr)
+        gate_lay.addLayout(gate_hdr)
 
         self.tbl_checks = QTableWidget(0, 3)
-        self.tbl_checks.setHorizontalHeaderLabels(["Check Item", "Status", "Live Evaluation Detail"])
-        self.tbl_checks.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_checks.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_checks.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.tbl_checks.verticalHeader().setVisible(False)
-        self.tbl_checks.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.tbl_checks.setAlternatingRowColors(True)
-        right_lay.addWidget(self.tbl_checks, 1)
+        self.tbl_checks.setHorizontalHeaderLabels(["Check Item", "Status", "Live Evaluation"])
+        configure_table(self.tbl_checks, sortable=False, row_height=25)
+        self.tbl_checks.setColumnWidth(0, 195)
+        self.tbl_checks.setColumnWidth(1, 76)
+        gate_lay.addWidget(self.tbl_checks, 1)
 
         self.lbl_blocking_summary = QLabel("")
         self.lbl_blocking_summary.setWordWrap(True)
-        self.lbl_blocking_summary.setStyleSheet("color: #fca5a5; font-size: 12px;")
-        right_lay.addWidget(self.lbl_blocking_summary)
+        gate_lay.addWidget(self.lbl_blocking_summary)
 
         nav_row = QHBoxLayout()
         nav_row.addStretch(1)
-        self.btn_goto_exec = QPushButton("Proceed to Step 3: Live Test Execution ->")
-        self.btn_goto_exec.setObjectName("SuccessButton")
+        self.btn_goto_exec = make_button("Proceed to Execution", variant="success", icon_name="run")
         self.btn_goto_exec.setEnabled(False)
         self.btn_goto_exec.clicked.connect(self._on_proceed_clicked)
         nav_row.addWidget(self.btn_goto_exec)
-        right_lay.addLayout(nav_row)
+        gate_lay.addLayout(nav_row)
 
+        right_lay.addWidget(grp_gate, 1)
+        left_scroll.setMinimumWidth(410)
         splitter.addWidget(right_panel)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
 
         self.load_profile_into_form(self.app_mgr.active_test)
         self.refresh_checklist()
+
+    @property
+    def last_checklist(self) -> Optional[PreTestChecklistResult]:
+        return self._last_checklist
 
     def refresh_controller_choices(self) -> None:
         current = self.cmb_controller.currentText()
@@ -333,6 +356,7 @@ class TestSetupPage(QWidget):
             for name, cb in self._estimator_checks.items():
                 cb.setChecked(name in enabled)
             self._update_mode_dependent_widgets()
+            self._update_summary_card(tp)
         finally:
             self._loading_ui = False
 
@@ -389,14 +413,66 @@ class TestSetupPage(QWidget):
         self.apply_profile_to_engine()
 
     def _update_mode_dependent_widgets(self) -> None:
-        op_mode = str(self.cmb_op_mode.currentData() or "")
-        is_cp = op_mode == "CP_DISCHARGE"
-        is_ms = op_mode == "MULTI_STAGE_CHARGE"
-        is_cycle = op_mode in ("CHARGE_REST_DISCHARGE", "CHARGE_REST_DISCHARGE_REST", "CYCLE_TEST")
-        self.sp_target_p.setEnabled(is_cp)
-        self.grp_multistage.setVisible(is_ms)
-        self.sp_rest_dur_s.setEnabled(is_cycle)
-        self.sp_cycles.setEnabled(op_mode == "CYCLE_TEST")
+        """Show only parameters applicable to the chosen operating mode."""
+        mode = str(self.cmb_op_mode.currentData() or "CCCV_CHARGE")
+        is_charge = mode in ("CC_CHARGE", "CCCV_CHARGE", "MULTI_STAGE_CHARGE", "RL_CHARGE")
+        is_combined = mode in ("CHARGE_REST_DISCHARGE", "CHARGE_REST_DISCHARGE_REST", "CYCLE_TEST")
+        is_dsg = mode in ("CC_DISCHARGE", "CV_DISCHARGE", "CP_DISCHARGE")
+
+        show_v = mode in ("CC_CHARGE", "CCCV_CHARGE", "RL_CHARGE", "CV_DISCHARGE") or is_combined
+        show_i = mode in ("CC_CHARGE", "CCCV_CHARGE", "RL_CHARGE", "CC_DISCHARGE") or is_combined
+        show_p = mode == "CP_DISCHARGE"
+        show_term_i = mode in ("CCCV_CHARGE", "MULTI_STAGE_CHARGE", "RL_CHARGE") or is_combined
+        show_max_cell = is_charge or is_combined
+        show_dsg_cutoff = is_dsg or is_combined
+        show_rest = is_combined
+        show_cycles = mode == "CYCLE_TEST"
+        show_ms = mode == "MULTI_STAGE_CHARGE"
+
+        visibility = [
+            (self.sp_target_v, show_v),
+            (self.sp_target_i, show_i),
+            (self.sp_target_p, show_p),
+            (self.sp_term_i, show_term_i),
+            (self.sp_max_cell_v, show_max_cell),
+            (self.sp_cutoff_v, show_dsg_cutoff),
+            (self.sp_min_cell_v, show_dsg_cutoff),
+            (self.sp_rest_dur_s, show_rest),
+            (self.sp_max_dur_s, True),
+            (self.sp_cycles, show_cycles),
+            (self.ed_multistage_json, show_ms),
+        ]
+        for field_widget, visible in visibility:
+            self.f_elec.setRowVisible(field_widget, visible)
+
+    def _update_summary_card(self, tp: TestProfile) -> None:
+        bat = self.app_mgr.active_battery
+        prot = self.app_mgr.active_protection
+        self.lbl_sum_bat.setText(f"{bat.display_name} ({bat.series_cells}S)")
+        shadow_tag = " [Shadow Dry-Run]" if tp.shadow_mode else ""
+        self.lbl_sum_mode.setText(f"{tp.operation_mode} via {tp.controller_name}{shadow_tag}")
+
+        if tp.operation_mode == "CP_DISCHARGE":
+            sp_txt = f"{tp.target_power_w:.1f} W constant power"
+        elif tp.operation_mode == "CV_DISCHARGE":
+            sp_txt = f"{tp.target_voltage_v:.2f} V constant voltage load"
+        elif tp.operation_mode == "CC_DISCHARGE":
+            sp_txt = f"{tp.target_current_a:.2f} A constant current load"
+        elif tp.operation_mode == "MULTI_STAGE_CHARGE":
+            sp_txt = f"{len(tp.multi_stage_steps)} stepped stage(s)"
+        else:
+            sp_txt = f"{tp.target_voltage_v:.2f} V / {tp.target_current_a:.2f} A"
+        self.lbl_sum_setpoint.setText(sp_txt)
+
+        self.lbl_sum_limits.setText(
+            f"BMS COV {prot.bms.cov_threshold_v:.2f} V · CUV {prot.bms.cuv_threshold_v:.2f} V · "
+            f"SW Max {prot.software.max_temp_c:.0f} °C"
+        )
+        self.lbl_sum_term.setText(
+            f"Taper < {tp.termination_current_a:.2f} A · Pack >= {tp.cutoff_voltage_v:.2f} V · Max {tp.max_duration_s:.0f} s"
+        )
+        out_dir = tp.output_dir or str(self.app_mgr.user_dirs["tests_dir"])
+        self.lbl_sum_logging.setText(f"{tp.sampling_interval_s:.2f} s  ->  {Path(out_dir).name}")
 
     def _on_any_param_edited(self) -> None:
         if self._loading_ui:
@@ -434,6 +510,7 @@ class TestSetupPage(QWidget):
     def apply_profile_to_engine(self) -> None:
         prof = self.build_profile_from_form()
         self.app_mgr.update_profiles(test_profile=prof)
+        self._update_summary_card(prof)
         self.refresh_checklist()
 
     def refresh_checklist(self) -> PreTestChecklistResult:
@@ -443,27 +520,25 @@ class TestSetupPage(QWidget):
             self.app_mgr.active_test,
         )
         self._last_checklist = res
+        self._update_summary_card(self.app_mgr.active_test)
+
         self.tbl_checks.setRowCount(len(res.checks))
         for row, item in enumerate(res.checks):
-            it_name = QTableWidgetItem(item.name)
-            it_stat = QTableWidgetItem("PASS" if item.passed else "BLOCKED")
-            it_stat.setForeground(QColor("#4ade80" if item.passed else "#fca5a5"))
-            it_det = QTableWidgetItem(item.detail)
-            self.tbl_checks.setItem(row, 0, it_name)
+            self.tbl_checks.setItem(row, 0, make_text_item(item.name))
+            it_stat = make_text_item("Pass" if item.passed else "Blocked")
+            apply_table_item_tone(it_stat, "ok" if item.passed else "err")
             self.tbl_checks.setItem(row, 1, it_stat)
-            self.tbl_checks.setItem(row, 2, it_det)
+            self.tbl_checks.setItem(row, 2, make_text_item(item.detail))
 
         if res.ready:
-            self.lbl_gate_badge.setText(f"READY ({len(res.checks)}/{len(res.checks)} PASSED)")
-            self.lbl_gate_badge.setStyleSheet(status_pill_style("ok"))
-            self.lbl_blocking_summary.setText("All hardware, safety, battery, and storage readiness gates satisfied.")
-            self.lbl_blocking_summary.setStyleSheet("color: #86efac; font-size: 12px;")
+            self.gate_badge.set_status(f"Ready ({len(res.checks)}/12 passed)", "ok")
+            self.lbl_blocking_summary.setText("All hardware, safety, battery, and storage readiness checks passed.")
+            apply_tone(self.lbl_blocking_summary, "ok")
         else:
             passed_cnt = sum(1 for c in res.checks if c.passed)
-            self.lbl_gate_badge.setText(f"BLOCKED ({passed_cnt}/{len(res.checks)})")
-            self.lbl_gate_badge.setStyleSheet(status_pill_style("err"))
-            self.lbl_blocking_summary.setText("Blocking reasons: " + " | ".join(res.blocking_reasons[:4]))
-            self.lbl_blocking_summary.setStyleSheet("color: #fca5a5; font-size: 12px;")
+            self.gate_badge.set_status(f"Blocked ({passed_cnt}/{len(res.checks)})", "err")
+            self.lbl_blocking_summary.setText("Cannot start until resolved: " + "  |  ".join(res.blocking_reasons[:3]))
+            apply_tone(self.lbl_blocking_summary, "err")
 
         self.btn_goto_exec.setEnabled(res.ready)
         self.checklist_ready_changed.emit(res.ready)
